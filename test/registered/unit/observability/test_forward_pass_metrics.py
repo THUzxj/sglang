@@ -14,6 +14,7 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     PrefillStats,
     SchedulerMetricsReporter,
 )
+from sglang.srt.observability.metrics_collector import QueueCount
 
 
 def _make_ps(**overrides) -> ParallelState:
@@ -388,6 +389,8 @@ class TestIdleMetrics(unittest.TestCase):
         self.reporter._device_timer_window_batch_count = 7
         self.reporter.last_decode_stats_tic = 10.0
         self.reporter.last_decode_log_time = 20.0
+        self.reporter.last_prefill_stats_tic = 30.0
+        self.reporter.last_prefill_log_time = 40.0
 
         with (
             patch(
@@ -404,10 +407,75 @@ class TestIdleMetrics(unittest.TestCase):
 
         self.assertEqual(self.reporter.last_decode_stats_tic, 102.0)
         self.assertEqual(self.reporter.last_decode_log_time, 102.0)
+        self.assertEqual(self.reporter.last_prefill_stats_tic, 102.0)
+        self.assertEqual(self.reporter.last_prefill_log_time, 102.0)
         self.assertTrue(math.isnan(self.reporter.fwd_occupancy))
         self.assertTrue(math.isnan(self.reporter.stats.fwd_occupancy))
         self.assertEqual(self.reporter._device_timer_window_batch_count, 0)
         self.assertEqual(self.published_occupancies, [])
+
+    def test_prefill_batch_log_includes_server_time_and_log_interval_ms(self):
+        self.scheduler.disaggregation_mode = DisaggregationMode.PREFILL
+        self.scheduler.disagg_prefill_bootstrap_queue = types.SimpleNamespace(queue=[])
+        self.scheduler.disagg_prefill_inflight_queue = []
+        self.scheduler.forward_ct = 1
+        self.scheduler.kv_events_publisher = types.SimpleNamespace(
+            publish_kv_events=lambda: None,
+        )
+        self.scheduler.pool_stats_observer = types.SimpleNamespace(
+            get_pool_stats=lambda: types.SimpleNamespace(
+                get_prefill_usage_msg_parts=lambda: ["token usage: 0.10"],
+                update_scheduler_stats=lambda _: None,
+            ),
+            streaming_session_count=lambda: 0,
+            session_held_tokens=lambda: 0,
+        )
+        self.reporter.last_prefill_stats_tic = 100.0
+        self.reporter.last_prefill_log_time = 100.0
+
+        batch = types.SimpleNamespace(
+            launch_ts=100.0,
+            finish_ts=100.025,
+            forward_iter=1,
+            reqs=[types.SimpleNamespace(pending_bootstrap=False)],
+        )
+        prefill_stats = PrefillStats(
+            log_input_tokens=128,
+            log_hit_tokens=64,
+            new_token_ratio=0.5,
+            num_running_reqs=QueueCount(total=0),
+            num_new_seqs=1,
+        )
+
+        messages = []
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.time.perf_counter",
+                side_effect=[100.035, 105.0, 105.020],
+            ),
+            patch(
+                "sglang.srt.managers.scheduler_components.metrics_reporter.logger.info",
+                side_effect=messages.append,
+            ),
+        ):
+            self.reporter.report_prefill_stats(
+                batch=batch,
+                prefill_stats=prefill_stats,
+                can_run_cuda_graph=False,
+            )
+            self.reporter._maybe_log_idle_metrics()
+            self.reporter.report_prefill_stats(
+                batch=batch,
+                prefill_stats=prefill_stats,
+                can_run_cuda_graph=False,
+            )
+
+        self.assertEqual(len(messages), 2)
+        self.assertIn("Prefill batch, ", messages[0])
+        self.assertIn("server time: ", messages[0])
+        self.assertIn("log interval (ms): 35.000", messages[0])
+        self.assertIn("server time: ", messages[1])
+        self.assertIn("log interval (ms): 20.000", messages[1])
 
 
 if __name__ == "__main__":

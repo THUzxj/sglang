@@ -306,6 +306,7 @@ class SchedulerMetricsReporter:
         self.last_decode_stats_tic = time.perf_counter()
         self.last_decode_log_time = self.last_decode_stats_tic
         self.last_prefill_stats_tic = time.perf_counter()
+        self.last_prefill_log_time = self.last_prefill_stats_tic
         self.last_gen_throughput: float = 0.0
         self.last_input_throughput: float = 0.0
         self.step_time_dict = defaultdict(list)  # Dict[batch size -> step time]
@@ -724,7 +725,9 @@ class SchedulerMetricsReporter:
 
         now = time.perf_counter()
         gap_latency = now - self.last_prefill_stats_tic
+        log_time_delta = now - self.last_prefill_log_time
         self.last_prefill_stats_tic = now
+        self.last_prefill_log_time = now
         self.last_input_throughput = (
             prefill_stats.log_input_tokens / gap_latency if gap_latency > 0 else 0.0
         )
@@ -845,7 +848,11 @@ class SchedulerMetricsReporter:
             msg += f", fwd occupancy: {self.fwd_occupancy:.2f}%"
 
         if self.is_stats_logging_rank:
-            logger.info(msg)
+            server_time = datetime.now().isoformat(timespec="milliseconds")
+            logger.info(
+                f"{msg}, server time: {server_time}, "
+                f"log interval (ms): {(log_time_delta * 1000):.3f}"
+            )
         if self.current_scheduler_metrics_enabled:
             self.metrics_collector.increment_prefill_cuda_graph_pass(
                 value=can_run_cuda_graph
@@ -1404,10 +1411,10 @@ class SchedulerMetricsReporter:
 
     def _maybe_log_idle_metrics(self):
         """Reset forward timing and publish idle metrics when needed."""
-        # Keep idle wall time out of the next decode report. This hook runs on
-        # every idle scheduler iteration, including when metrics are disabled,
-        # so the first decode interval after an idle period starts from the
-        # most recent idle iteration instead of the previous decode log.
+        # Keep idle wall time out of the next prefill/decode report. This hook
+        # runs on every idle scheduler iteration, including when metrics are
+        # disabled, so the first batch interval after an idle period starts
+        # from the most recent idle iteration instead of the previous log.
         getattr(self, "_overlap_disagg_decode_timing", {}).clear()
         graph_timer = self._get_graph_replay_timer()
         if graph_timer is not None:
@@ -1415,6 +1422,8 @@ class SchedulerMetricsReporter:
         now = time.perf_counter()
         self.last_decode_stats_tic = now
         self.last_decode_log_time = now
+        self.last_prefill_stats_tic = now
+        self.last_prefill_log_time = now
 
         # Preserve the transition so the rate limit cannot leave a finite idle gauge.
         is_fwd_occupancy_stale = ENABLE_METRICS_DEVICE_TIMER and not math.isnan(
