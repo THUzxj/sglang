@@ -298,6 +298,155 @@ class VirtualL2Test(unittest.TestCase):
         self.assertEqual(stage.free_slots, 1)
         self.assertEqual(pool.state(0), "READY_L2")
 
+    def test_noop_config_allows_zero_staging_and_keeps_l3_guard(self):
+        cfg = VirtualL2Config(
+            enabled=True, capacity_gb=64, staging_gb=0, dma_mode="noop"
+        ).validate()
+        self.assertEqual(cfg.dma_mode, "noop")
+        self.assertEqual(cfg.staging_bytes, 0)
+        with self.assertRaises(ValueError):
+            VirtualL2Config(
+                enabled=True, capacity_gb=64, staging_gb=-1, dma_mode="noop"
+            ).validate()
+        with self.assertRaises(ValueError):
+            VirtualL2Config(
+                enabled=True,
+                capacity_gb=64,
+                staging_gb=0,
+                dma_mode="noop",
+                disable_real_l3=False,
+            ).validate()
+
+    def test_noop_factory_skips_stage_pools_and_returns_immediately(self):
+        from types import SimpleNamespace
+        from sglang.srt.mem_cache.virtual_l2.factory import build_virtual_host_pool
+
+        class DevicePool:
+            layer_num = 2
+            start_layer = 0
+
+            def __init__(self):
+                self.kv_buffer = [
+                    torch.arange(8, dtype=torch.uint8).reshape(4, 2) + i * 8 + 1
+                    for i in range(2)
+                ]
+
+        args = SimpleNamespace(
+            virtual_l2_enable=True,
+            virtual_l2_capacity_gb=1.0,
+            virtual_l2_staging_gb=0.0,
+            virtual_l2_stage_ring_entries=4,
+            virtual_l2_data_pattern="zeros",
+            virtual_l2_dma_mode="noop",
+            virtual_l2_disable_real_l3=True,
+            virtual_l2_allow_pd=False,
+            virtual_l2_bandwidth_gbps=0.0,
+            virtual_l2_fixed_latency_us=0.0,
+            disaggregation_mode="null",
+            disaggregation_enable=False,
+        )
+        device = DevicePool()
+        original_layer0 = device.kv_buffer[0].clone()
+        original_layer1 = device.kv_buffer[1].clone()
+        pool = build_virtual_host_pool(device, page_size=1, server_args=args)
+        self.assertTrue(pool.is_noop_virtual_l2)
+        self.assertIsNone(pool.virtual_l2_d2h_stage)
+        self.assertIsNone(pool.virtual_l2_h2d_stage)
+
+        host = pool.alloc(2)
+        self.assertEqual(pool._states, {})
+        self.assertEqual(pool.state(0), "READY_L2")
+
+        pool.backup_from_device_all_layer(device, host, torch.tensor([0, 1]), "direct")
+        self.assertEqual(pool._pending_dma, [])
+        self.assertEqual(pool.virtual_l2_metrics.d2h_bytes, 8)
+        self.assertEqual(pool.virtual_l2_metrics.d2h_submissions, 1)
+
+        pool.load_to_device_per_layer(device, host, torch.tensor([0, 1]), 0, "direct")
+        pool.load_to_device_per_layer(device, host, torch.tensor([0, 1]), 1, "direct")
+        self.assertEqual(pool._pending_dma, [])
+        self.assertEqual(pool.virtual_l2_metrics.h2d_bytes, 8)
+        self.assertEqual(pool.virtual_l2_metrics.h2d_submissions, 2)
+        # Zero-transfer mode must not overwrite GPU buffers.
+        self.assertTrue(torch.equal(device.kv_buffer[0], original_layer0))
+        self.assertTrue(torch.equal(device.kv_buffer[1], original_layer1))
+
+        pool.free(host)
+        self.assertEqual(pool.available_size(), pool.size)
+        self.assertEqual(pool.state(0), "FREE")
+        with self.assertRaises(RuntimeError):
+            pool.free(host)
+
+    def test_noop_mamba_pool_conserves_bytes_without_touching_device_state(self):
+        from types import SimpleNamespace
+        from sglang.srt.mem_cache.virtual_l2.factory import build_virtual_host_pool
+
+        class DevicePool:
+            num_mamba_layers = 2
+            size = 16
+            mamba_layer_ids = [0, 3]
+
+            def __init__(self):
+                self.temporal = torch.full((2, 16, 4), 7.0, dtype=torch.float32)
+                self.conv = torch.full((2, 16, 2), 3.0, dtype=torch.float32)
+
+            def _iter_transfer_state_tensors(self):
+                return iter((
+                    ("temporal", self.temporal, 0),
+                    ("conv", self.conv, 0),
+                ))
+
+        args = SimpleNamespace(
+            virtual_l2_enable=True,
+            virtual_l2_capacity_gb=1.0,
+            virtual_l2_staging_gb=0.0,
+            virtual_l2_stage_ring_entries=4,
+            virtual_l2_data_pattern="zeros",
+            virtual_l2_dma_mode="noop",
+            virtual_l2_disable_real_l3=True,
+            virtual_l2_allow_pd=False,
+            virtual_l2_bandwidth_gbps=0.0,
+            virtual_l2_fixed_latency_us=0.0,
+        )
+        device = DevicePool()
+        pool = build_virtual_host_pool(
+            device, page_size=1, pool_name="mamba", server_args=args
+        )
+        # Per-layer bytes = (4 + 2) * 4 bytes = 24; 2 layers = 48 bytes/slot.
+        self.assertEqual(pool.size_per_token, 48)
+        host = pool.alloc(3)
+        pool.backup_from_device_all_layer(device, host, torch.tensor([0, 1, 2]), "kernel")
+        pool.load_to_device_per_layer(device, host, torch.tensor([0, 1, 2]), 0, "kernel")
+        pool.load_to_device_per_layer(device, host, torch.tensor([0, 1, 2]), 1, "kernel")
+        self.assertEqual(pool.virtual_l2_metrics.d2h_bytes, 3 * 48)
+        self.assertEqual(pool.virtual_l2_metrics.h2d_bytes, 3 * 48)
+        self.assertTrue(torch.equal(device.temporal, torch.full((2, 16, 4), 7.0)))
+        self.assertTrue(torch.equal(device.conv, torch.full((2, 16, 2), 3.0)))
+
+    def test_noop_keeps_existing_model_layout_guards(self):
+        from types import SimpleNamespace
+        from sglang.srt.mem_cache.virtual_l2.factory import build_virtual_host_pool
+
+        class HNDDevicePool:
+            layer_num = 1
+            use_hnd = True
+            kv_buffer = [torch.zeros((4, 2), dtype=torch.uint8)]
+
+        args = SimpleNamespace(
+            virtual_l2_enable=True,
+            virtual_l2_capacity_gb=1.0,
+            virtual_l2_staging_gb=0.0,
+            virtual_l2_stage_ring_entries=4,
+            virtual_l2_data_pattern="zeros",
+            virtual_l2_dma_mode="noop",
+            virtual_l2_disable_real_l3=True,
+            virtual_l2_allow_pd=False,
+            virtual_l2_bandwidth_gbps=0.0,
+            virtual_l2_fixed_latency_us=0.0,
+        )
+        with self.assertRaises(NotImplementedError):
+            build_virtual_host_pool(HNDDevicePool(), page_size=1, server_args=args)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -87,6 +87,7 @@ def build_virtual_host_pool(device_pool, *, page_size: int, pool_name: str = "kv
         layer_num=layer_num,
         size_per_token=bytes_per_token,
         device_pool=device_pool,
+        dma_mode=config.dma_mode,
     )
     if pool_name == "mamba":
         pool.geometry = VirtualPoolGeometry(
@@ -97,43 +98,50 @@ def build_virtual_host_pool(device_pool, *, page_size: int, pool_name: str = "kv
             layer_map=getattr(device_pool, "mamba_layer_ids", None),
             codec="MAMBA",
         )
-    # All pools lease from worker-wide rings. Each lease identifies a distinct
-    # physical slot, so simultaneous transfers cannot overwrite one another.
-    # Chunk sizing is pool-specific and rejects a payload larger than a slot.
-    # Keep synchronization objects and staging pools out of ServerArgs. That
-    # object is sent through scheduler IPC and must remain pickleable.
-    stage_config = (
-        config.staging_bytes,
-        config.stage_ring_entries,
-    )
-    with _STAGE_POOLS_LOCK:
-        shared_stages = _STAGE_POOLS_BY_CONFIG.get(stage_config)
-        if shared_stages is None:
-            shared_stages = create_stage_pools(config)
-            _STAGE_POOLS_BY_CONFIG[stage_config] = shared_stages
-        d2h_stage, h2d_stage = shared_stages
-    if not hasattr(d2h_stage, "owners"):
-        d2h_stage.owners = []
-    if not hasattr(h2d_stage, "owners"):
-        h2d_stage.owners = []
-    d2h_stage.owners.append(pool)
-    h2d_stage.owners.append(pool)
+    if config.dma_mode == "noop":
+        d2h_stage = None
+        h2d_stage = None
+        staging_physical_bytes = 0
+    else:
+        # All pools lease from worker-wide rings. Each lease identifies a distinct
+        # physical slot, so simultaneous transfers cannot overwrite one another.
+        # Chunk sizing is pool-specific and rejects a payload larger than a slot.
+        # Keep synchronization objects and staging pools out of ServerArgs. That
+        # object is sent through scheduler IPC and must remain pickleable.
+        stage_config = (
+            config.staging_bytes,
+            config.stage_ring_entries,
+        )
+        with _STAGE_POOLS_LOCK:
+            shared_stages = _STAGE_POOLS_BY_CONFIG.get(stage_config)
+            if shared_stages is None:
+                shared_stages = create_stage_pools(config)
+                _STAGE_POOLS_BY_CONFIG[stage_config] = shared_stages
+            d2h_stage, h2d_stage = shared_stages
+        if not hasattr(d2h_stage, "owners"):
+            d2h_stage.owners = []
+        if not hasattr(h2d_stage, "owners"):
+            h2d_stage.owners = []
+        d2h_stage.owners.append(pool)
+        h2d_stage.owners.append(pool)
+        staging_physical_bytes = d2h_stage.physical_bytes + h2d_stage.physical_bytes
     pool.virtual_l2_config = config
     pool.virtual_l2_d2h_stage = d2h_stage
     pool.virtual_l2_h2d_stage = h2d_stage
     pool.virtual_l2_metrics = VirtualL2Metrics()
     logger.info(
-        "Virtual L2 pool configured: name=%s budget_bytes=%d capacity_bytes=%d "
+        "Virtual L2 pool configured: name=%s dma_mode=%s budget_bytes=%d capacity_bytes=%d "
         "bytes_per_unit=%d logical_units=%d page_size=%d "
         "worker_shared_staging_budget_bytes=%d "
         "worker_shared_staging_physical_bytes=%d",
         pool_name,
+        config.dma_mode,
         budget,
         geometry.capacity_bytes,
         bytes_per_token,
         geometry.capacity_units,
         page_size,
         config.staging_bytes,
-        d2h_stage.physical_bytes + h2d_stage.physical_bytes,
+        staging_physical_bytes,
     )
     return pool

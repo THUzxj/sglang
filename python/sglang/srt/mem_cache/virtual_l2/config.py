@@ -11,7 +11,7 @@ from typing import Literal
 
 
 DataPattern = Literal["zeros", "ones"]
-DMAMode = Literal["native", "paced"]
+DMAMode = Literal["native", "paced", "noop"]
 
 
 @dataclass(frozen=True)
@@ -40,18 +40,24 @@ class VirtualL2Config:
             return self
         if self.capacity_gb <= 0:
             raise ValueError("virtual L2 capacity must be greater than zero")
-        if self.staging_gb <= 0:
-            raise ValueError("virtual L2 staging size must be greater than zero")
-        if self.stage_ring_entries < 1:
-            raise ValueError("virtual L2 stage ring entries must be positive")
-        if self.data_pattern not in ("zeros", "ones"):
-            raise ValueError(f"unsupported virtual L2 data pattern: {self.data_pattern}")
-        if self.dma_mode not in ("native", "paced"):
+        if self.dma_mode not in ("native", "paced", "noop"):
             raise ValueError(f"unsupported virtual L2 DMA mode: {self.dma_mode}")
         if self.dma_mode == "paced":
             raise ValueError(
-                "paced Virtual L2 DMA is not implemented; use --virtual-l2-dma-mode native"
+                "paced Virtual L2 DMA is not implemented; use --virtual-l2-dma-mode native or noop"
             )
+        if self.dma_mode == "noop":
+            if self.staging_gb < 0:
+                raise ValueError("virtual L2 staging size cannot be negative")
+            if self.stage_ring_entries < 0:
+                raise ValueError("virtual L2 stage ring entries cannot be negative")
+        else:
+            if self.staging_gb <= 0:
+                raise ValueError("virtual L2 staging size must be greater than zero")
+            if self.stage_ring_entries < 1:
+                raise ValueError("virtual L2 stage ring entries must be positive")
+        if self.data_pattern not in ("zeros", "ones"):
+            raise ValueError(f"unsupported virtual L2 data pattern: {self.data_pattern}")
         if not self.disable_real_l3:
             raise ValueError(
                 "Virtual L2 cannot write production L3; use a separate shadow namespace"

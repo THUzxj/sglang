@@ -19,7 +19,8 @@ logger = logging.getLogger(__name__)
 
 class VirtualHostPool:
     def __init__(self, geometry: VirtualPoolGeometry, *, layer_num: int = 0,
-                 size_per_token: int | None = None, device_pool=None):
+                 size_per_token: int | None = None, device_pool=None,
+                 dma_mode: str = "native"):
         self.layout = "page_first_direct"
         self.device = "cpu"
         self.dtype = getattr(device_pool, "dtype", torch.uint8 if torch else None)
@@ -39,24 +40,42 @@ class VirtualHostPool:
         self._states: dict[int, str] = {}
         self.synthetic_cache_data = True
         self.is_virtual_l2_pool = True
+        self.dma_mode = dma_mode
+        self.is_noop_virtual_l2 = dma_mode == "noop"
         self.virtual_l2_state = {}
         self.virtual_l2_adapter = None
         self.virtual_l2_d2h_stage = None
         self.virtual_l2_h2d_stage = None
         self.virtual_l2_metrics = VirtualL2Metrics()
         self._state_lock = threading.RLock()
+        self._layer_bytes = self._compute_layer_bytes() if self.is_noop_virtual_l2 else ()
+
+    def _compute_layer_bytes(self) -> tuple[int, ...]:
+        if self.layer_num <= 0:
+            return ()
+        if self.device_pool is not None:
+            return tuple(
+                sum(t[0].numel() * t.element_size() for t in self._device_layers(layer))
+                for layer in range(self.layer_num)
+            )
+        base, rem = divmod(self.size_per_token, self.layer_num)
+        return tuple(
+            base + (rem if layer == self.layer_num - 1 else 0)
+            for layer in range(self.layer_num)
+        )
 
     def alloc(self, req_size: int):
         with self._state_lock:
             allocation = self._allocator.alloc(int(req_size))
             if allocation is None:
                 return None
-            if hasattr(allocation.slots, "start") and hasattr(allocation.slots, "stop"):
-                for slot in range(allocation.slots.start, allocation.slots.stop):
-                    self._states[slot] = "RESERVED"
-            else:
-                for slot in allocation.slots:
-                    self._states[slot] = "RESERVED"
+            if not self.is_noop_virtual_l2:
+                if hasattr(allocation.slots, "start") and hasattr(allocation.slots, "stop"):
+                    for slot in range(allocation.slots.start, allocation.slots.stop):
+                        self._states[slot] = "RESERVED"
+                else:
+                    for slot in allocation.slots:
+                        self._states[slot] = "RESERVED"
             if torch is not None:
                 # Metadata-only pool: the returned tensor is still bounded by
                 # the caller's request size, never by total L2 capacity.
@@ -68,24 +87,30 @@ class VirtualHostPool:
             return list(allocation.slots)
 
     def free(self, indices) -> int:
-        self._drain_dma()
+        if not self.is_noop_virtual_l2:
+            self._drain_dma()
         slots = [int(x) for x in indices.tolist()] if hasattr(indices, "tolist") else list(indices)
         with self._state_lock:
-            pending = [slot for slot in slots if self._states.get(slot) in {"PENDING_D2H", "PENDING_H2D"}]
-            if pending:
-                raise RuntimeError(f"cannot free Virtual L2 slots while DMA is pending: {pending[:4]}")
+            if not self.is_noop_virtual_l2:
+                pending = [slot for slot in slots if self._states.get(slot) in {"PENDING_D2H", "PENDING_H2D"}]
+                if pending:
+                    raise RuntimeError(f"cannot free Virtual L2 slots while DMA is pending: {pending[:4]}")
             count = self._allocator.free(slots)
-            for slot in slots:
-                self._states.pop(slot, None)
+            if not self.is_noop_virtual_l2:
+                for slot in slots:
+                    self._states.pop(slot, None)
             return count
 
     def available_size(self) -> int:
         return self._allocator.available
 
     def clear(self) -> None:
-        self._drain_dma()
+        if not self.is_noop_virtual_l2:
+            self._drain_dma()
         with self._state_lock:
-            if any(state in {"PENDING_D2H", "PENDING_H2D"} for state in self._states.values()):
+            if not self.is_noop_virtual_l2 and any(
+                state in {"PENDING_D2H", "PENDING_H2D"} for state in self._states.values()
+            ):
                 raise RuntimeError("cannot clear Virtual L2 pool while DMA is pending")
             self._allocator.clear()
             self._states.clear()
@@ -105,6 +130,10 @@ class VirtualHostPool:
         with self._state_lock:
             for index in indices.tolist() if hasattr(indices, "tolist") else indices:
                 index = int(index)
+                if self.is_noop_virtual_l2:
+                    if self._allocator.generation(index) == 0:
+                        raise RuntimeError("cannot mark an unallocated virtual slot ready")
+                    continue
                 if index not in self._states:
                     raise RuntimeError("cannot mark an unallocated virtual slot ready")
                 # D2H and H2D can overlap for the same logical page: a page
@@ -123,6 +152,11 @@ class VirtualHostPool:
             raise ValueError(f"invalid Virtual L2 state: {state}")
         with self._state_lock:
             values = [int(index) for index in (indices.tolist() if hasattr(indices, "tolist") else indices)]
+            if self.is_noop_virtual_l2:
+                missing = [index for index in values if self._allocator.generation(index) == 0]
+                if missing:
+                    raise RuntimeError("cannot transition an unallocated virtual slot")
+                return
             missing = [index for index in values if index not in self._states]
             if missing:
                 raise RuntimeError("cannot transition an unallocated virtual slot")
@@ -131,6 +165,8 @@ class VirtualHostPool:
                 self._states[index] = state
 
     def state(self, index: int) -> str:
+        if self.is_noop_virtual_l2:
+            return "READY_L2" if self._allocator.generation(index) > 0 else "FREE"
         return self._states.get(int(index), "FREE")
 
     def prepare_transfer_indices(self, host_indices, device_indices, io_backend):
@@ -178,6 +214,8 @@ class VirtualHostPool:
         return buffers if isinstance(buffers, (tuple, list)) else (buffers,)
 
     def backup_stage_chunk(self, chunk, stream=None):
+        if self.is_noop_virtual_l2:
+            return None
         if torch is None:
             raise RuntimeError("Virtual L2 DMA requires torch")
         stage = self.virtual_l2_d2h_stage.buffer[chunk.physical_stage_ids[0]]
@@ -195,6 +233,8 @@ class VirtualHostPool:
         return self._record_event(stream)
 
     def load_stage_chunk(self, chunk, layer_id, stream=None):
+        if self.is_noop_virtual_l2:
+            return None
         if torch is None:
             raise RuntimeError("Virtual L2 DMA requires torch")
         source = self.virtual_l2_h2d_stage.buffer[chunk.physical_stage_ids[0]].view(torch.uint8)
@@ -355,6 +395,18 @@ class VirtualHostPool:
         return MHAStageAdapter(self)
 
     def backup_from_device_all_layer(self, device_pool, host_indices, device_indices, io_backend):
+        if self.is_noop_virtual_l2:
+            if host_indices is None:
+                return
+            num_units = (
+                int(host_indices.numel())
+                if hasattr(host_indices, "numel")
+                else len(host_indices)
+            )
+            if num_units > 0:
+                self.virtual_l2_metrics.record("D2H", num_units * self.size_per_token)
+            return
+
         from .transfer import VirtualL2TransferEngine
 
         stream = torch.cuda.current_stream() if torch.cuda.is_available() else None
@@ -372,6 +424,24 @@ class VirtualHostPool:
         )
 
     def load_to_device_per_layer(self, device_pool, host_indices, device_indices, layer_id, io_backend):
+        if self.is_noop_virtual_l2:
+            if host_indices is None:
+                return
+            num_units = (
+                int(host_indices.numel())
+                if hasattr(host_indices, "numel")
+                else len(host_indices)
+            )
+            if num_units > 0:
+                if 0 <= layer_id < len(self._layer_bytes):
+                    layer_bytes = self._layer_bytes[layer_id]
+                elif self.layer_num > 0:
+                    layer_bytes = self.size_per_token // self.layer_num
+                else:
+                    layer_bytes = self.size_per_token
+                self.virtual_l2_metrics.record("H2D", num_units * layer_bytes)
+            return
+
         from .transfer import VirtualL2TransferEngine
 
         stream = torch.cuda.current_stream() if torch.cuda.is_available() else None

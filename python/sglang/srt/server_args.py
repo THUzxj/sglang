@@ -2697,7 +2697,10 @@ class ServerArgs:
     ] = "zeros"
     virtual_l2_dma_mode: A[
         str,
-        Arg(help="Virtual L2 DMA pacing mode.", choices=["native", "paced"]),
+        Arg(
+            help="Virtual L2 DMA mode ('native' real staging DMA, 'noop' zero-transfer instant return, 'paced' unimplemented).",
+            choices=["native", "paced", "noop"],
+        ),
         NS("memory"),
     ] = "native"
     virtual_l2_disable_real_l3: A[
@@ -7289,7 +7292,8 @@ class ServerArgs:
                     "Virtual L2 cannot be combined with production L3; use a separate shadow namespace"
                 )
             logger.warning(
-                "Virtual L2 enabled: cache payloads are synthetic and this run is performance-only"
+                "Virtual L2 enabled (dma_mode=%s): cache payloads are synthetic and this run is performance-only",
+                self.virtual_l2_dma_mode,
             )
         # Skip all normalization when neither hicache nor decode-offload path is active.
         if not (
