@@ -2773,8 +2773,18 @@ class SchedulerDisaggregationDecodeMixin:
         self: Scheduler, running_batch: ScheduleBatch
     ) -> NextBatchPlan:
         """Process prebuilt batch and schedule the next decode batch."""
+        timing = self.metrics_reporter.disagg_decode_batch_timing
+        if timing is not None and not (
+            running_batch.reqs or self.waiting_queue or self.paused_compact_queue
+        ):
+            timing = None
+        start_ns = time.perf_counter_ns() if timing is not None else 0
+        stage_start_ns = start_ns
+
         # Process pending prebuilt batch: output processing + filter + merge
         new_prebuilt_batch = self.get_new_prebuilt_batch(running_batch)
+        if timing is not None:
+            stage_start_ns = timing.record("get_new_prebuilt_batch", stage_start_ns)
         if new_prebuilt_batch:
             assert self.chunked_req is None
             self.batch_result_processor.process_batch_result_prebuilt(
@@ -2788,19 +2798,32 @@ class SchedulerDisaggregationDecodeMixin:
                         running_batch.hisparse_coordinator = self.hisparse_coordinator
                 else:
                     running_batch.merge_batch(new_prebuilt_batch)
+            if timing is not None:
+                stage_start_ns = timing.record("process_prebuilt_batch", stage_start_ns)
 
         running_batch = self._resume_paused_compacts(running_batch)
+        if timing is not None:
+            stage_start_ns = timing.record("_resume_paused_compacts", stage_start_ns)
 
         # Schedule decode batch
         if running_batch.is_empty():
             ret = None
         else:
-            running_batch = self.update_running_batch(running_batch)
+            running_batch = self.update_running_batch(
+                running_batch, decode_timing=timing
+            )
+            if timing is not None:
+                stage_start_ns = timing.record("update_running_batch", stage_start_ns)
             ret = running_batch if not running_batch.is_empty() else None
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
+        if timing is not None:
+            timing.record("maybe_prepare_mlp_sync_batch", stage_start_ns)
         if ret:
             set_schedule_time_batch(ret)
+        if timing is not None:
+            end_ns = timing.record("get_next_disagg_decode_batch_to_run", start_ns)
+            timing.maybe_log(end_ns, self, running_batch)
         return NextBatchPlan(batch_to_run=ret, running_batch=running_batch)
 
     def get_new_prebuilt_batch(

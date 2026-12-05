@@ -58,6 +58,54 @@ def _decode_total_seq_lens(batch: ScheduleBatch) -> int:
     return sum(req.seqlen for req in batch.reqs)
 
 
+class DisaggDecodeBatchTiming:
+    """Aggregate CPU wall time for the PD decode scheduling path."""
+
+    def __init__(self) -> None:
+        self.window_start_ns: int | None = None
+        self.samples_ns: dict[str, list[int]] = defaultdict(list)
+
+    def record(self, stage: str, start_ns: int) -> int:
+        end_ns = time.perf_counter_ns()
+        if self.window_start_ns is None:
+            self.window_start_ns = start_ns
+        self.samples_ns[stage].append(end_ns - start_ns)
+        return end_ns
+
+    def maybe_log(
+        self, end_ns: int, scheduler: Scheduler, running_batch: ScheduleBatch
+    ) -> None:
+        if self.window_start_ns is None:
+            return
+        elapsed_ns = end_ns - self.window_start_ns
+        if elapsed_ns < 1_000_000_000:
+            return
+
+        parts = []
+        for stage, samples in self.samples_ns.items():
+            count = len(samples)
+            samples.sort()
+            p95_idx = math.ceil(0.95 * count) - 1
+            parts.append(
+                f"{stage}: count={count}, avg_ms={sum(samples) / count / 1e6:.3f}, "
+                f"p95_ms={samples[p95_idx] / 1e6:.3f}"
+            )
+        logger.info(
+            "PD decode batch timing window_ms=%.3f running_req=%d "
+            "decode_kv_read_tokens=%d paused_compact_req=%d prealloc_req=%d, "
+            "server time: %s, %s",
+            elapsed_ns / 1e6,
+            len(running_batch.reqs),
+            _decode_total_seq_lens(running_batch) if running_batch.reqs else 0,
+            len(scheduler.paused_compact_queue),
+            len(scheduler.disagg_decode_prealloc_queue.queue),
+            datetime.now().isoformat(timespec="milliseconds"),
+            "; ".join(parts),
+        )
+        self.samples_ns.clear()
+        self.window_start_ns = None
+
+
 @dataclasses.dataclass
 class PrefillStats:
     """Stats for logging prefill batch metrics."""
@@ -139,6 +187,11 @@ class SchedulerMetricsReporter:
         )
         self.enable_kv_cache_events = (
             self.metrics_collector_context.enable_kv_cache_events
+        )
+        self.disagg_decode_batch_timing = (
+            DisaggDecodeBatchTiming()
+            if envs.SGLANG_LOG_DISAGG_DECODE_BATCH_TIMING.get()
+            else None
         )
         self._reset_context_engineering_timing()
         self._init_metrics(self.tp_rank, self.pp_rank, self.dp_rank)

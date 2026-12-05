@@ -237,6 +237,7 @@ from sglang.srt.managers.scheduler_components.memory_usage import (
 )
 from sglang.srt.managers.scheduler_components.metrics_reporter import (
     RECORD_STEP_TIME,
+    DisaggDecodeBatchTiming,
     PrefillStats,
     SchedulerMetricsReporter,
 )
@@ -3939,11 +3940,19 @@ class Scheduler(
         )
         return [victim], preferred_pair_key
 
-    def update_running_batch(self, batch: ScheduleBatch) -> Optional[ScheduleBatch]:
+    def update_running_batch(
+        self,
+        batch: ScheduleBatch,
+        *,
+        decode_timing: Optional[DisaggDecodeBatchTiming] = None,
+    ) -> Optional[ScheduleBatch]:
         """Update the current running decoding batch."""
+        stage_start_ns = time.perf_counter_ns() if decode_timing is not None else 0
         initial_bs = batch.batch_size()
 
         batch.filter_batch()
+        if decode_timing is not None:
+            stage_start_ns = decode_timing.record("filter_batch", stage_start_ns)
         if batch.is_empty():
             batch.batch_is_full = False
             return batch
@@ -3952,9 +3961,15 @@ class Scheduler(
         # become evictable, improving batch scheduling headroom.
         if self.enable_hierarchical_cache:
             self.tree_cache.flush_write_through_acks()
+            if decode_timing is not None:
+                stage_start_ns = decode_timing.record(
+                    "flush_write_through_acks", stage_start_ns
+                )
 
         retracted_reqs = self._retract_main_turn_decode_over_budget(batch)
         retracted_reqs.extend(self._retract_compact_decode_over_budget(batch))
+        if decode_timing is not None:
+            stage_start_ns = decode_timing.record("check_decode_budget", stage_start_ns)
         if retracted_reqs:
             self.metrics_reporter.num_retracted_reqs = len(retracted_reqs)
             for req in retracted_reqs:
@@ -3964,7 +3979,10 @@ class Scheduler(
                 return batch
 
         # Check if decode out of memory
-        if (kv_full_retract_flag := not batch.check_decode_mem()) or (
+        kv_full_retract_flag = not batch.check_decode_mem()
+        if decode_timing is not None:
+            stage_start_ns = decode_timing.record("check_decode_mem", stage_start_ns)
+        if kv_full_retract_flag or (
             TEST_RETRACT and self.forward_ct % TEST_RETRACT_INTERVAL == 0
         ):
             old_available_tokens = self.token_to_kv_pool_allocator.available_size()
@@ -4049,6 +4067,8 @@ class Scheduler(
 
             for req in retracted_reqs:
                 self._add_request_to_queue(req, is_retracted=True)
+            if decode_timing is not None:
+                decode_timing.record("retract_decode", stage_start_ns)
         else:
             self.new_token_ratio_tracker.decay_step()
 
@@ -4059,7 +4079,10 @@ class Scheduler(
             return batch
 
         # Update batch tensors
+        stage_start_ns = time.perf_counter_ns() if decode_timing is not None else 0
         batch.prepare_for_decode()
+        if decode_timing is not None:
+            decode_timing.record("prepare_for_decode", stage_start_ns)
         return batch
 
     def _retract_main_turn_decode_over_budget(
