@@ -6,6 +6,7 @@ import os
 import threading
 import time
 import uuid
+from datetime import datetime
 from typing import List, Optional
 
 import numpy as np
@@ -23,10 +24,12 @@ from sglang.srt.disaggregation.common.conn import (
 )
 from sglang.srt.disaggregation.common.utils import pack_int_lists, unpack_int_lists
 from sglang.srt.disaggregation.utils import DisaggregationMode
+from sglang.srt.environ import envs
 from sglang.srt.server_args import ServerArgs
 from sglang.srt.utils.network import NetworkAddress
 
 logger = logging.getLogger(__name__)
+_WAIT_LOG_THRESHOLD_MS = envs.SGLANG_LOG_PREFILL_WAIT_THRESHOLD_MS.get()
 
 GUARD = "NixlMsgGuard".encode("ascii")
 AUX_GUARD = "MetadataOnlyAux".encode("ascii")
@@ -391,6 +394,8 @@ class MetadataOnlyKVSender(CommonKVSender):
                 f"Missing metadata-only transfer info for room {self.bootstrap_room}"
             )
 
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            send_start = time.perf_counter()
         frames = [
             _tensor_to_bytes(slot)
             for slot in _metadata_slots(self.kv_mgr.metadata_buffers, self.aux_index)
@@ -417,6 +422,18 @@ class MetadataOnlyKVSender(CommonKVSender):
                     *frames,
                 ],
             )
+
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            elapsed_ms = (time.perf_counter() - send_start) * 1000
+            if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                logger.info(
+                    "Prefill wait: event=pd_metadata_send elapsed_ms=%.3f "
+                    "room=%s destinations=%d, server time: %s",
+                    elapsed_ms,
+                    self.bootstrap_room,
+                    len(room_infos),
+                    datetime.now().isoformat(timespec="milliseconds"),
+                )
 
     def poll(self) -> KVPoll:
         status = self.kv_mgr.check_status(self.bootstrap_room)

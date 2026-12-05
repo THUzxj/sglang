@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Iterator, NamedTuple, Optional, Sequence, TypeVar
 
@@ -96,6 +97,7 @@ COMPONENT_REGISTRY: dict[ComponentType, type[TreeComponent]] = {
 
 
 logger = logging.getLogger(__name__)
+_WAIT_LOG_THRESHOLD_MS = envs.SGLANG_LOG_PREFILL_WAIT_THRESHOLD_MS.get()
 
 
 class _OngoingWriteThrough(NamedTuple):
@@ -1485,9 +1487,26 @@ class UnifiedRadixCache(BasePrefixCache):
                 return None
         aux_xfers = [x for xfers in comp_xfers.values() for x in xfers]
         aux_xfers.extend(sidecar_xfers)
-        return self.cache_controller.write(
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            submit_start = time.perf_counter()
+        host_indices = self.cache_controller.write(
             device_value, node_id=node_id, extra_pools=aux_xfers or None
         )
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            elapsed_ms = (time.perf_counter() - submit_start) * 1000
+            if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                logger.info(
+                    "Prefill wait: event=hicache_write_submit elapsed_ms=%.3f "
+                    "node_id=%s kv_tokens=%d extra_transfers=%d submitted=%s, "
+                    "server time: %s",
+                    elapsed_ms,
+                    node_id,
+                    kv_tokens,
+                    len(aux_xfers),
+                    host_indices is not None,
+                    datetime.now().isoformat(timespec="milliseconds"),
+                )
+        return host_indices
 
     def _track_write_through_node(
         self,
@@ -2526,7 +2545,20 @@ class UnifiedRadixCache(BasePrefixCache):
             dtype=torch.int,
             device="cpu",
         )
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            start = time.perf_counter()
         self._all_reduce(ready_counts, torch.distributed.ReduceOp.MIN)
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            elapsed_ms = (time.perf_counter() - start) * 1000
+            if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                logger.info(
+                    "Prefill wait: event=hicache_all_reduce elapsed_ms=%.3f "
+                    "local_write_acks=%d local_load_acks=%d, server time: %s",
+                    elapsed_ms,
+                    write_acks,
+                    load_acks,
+                    datetime.now().isoformat(timespec="milliseconds"),
+                )
 
         count_values = list(map(int, ready_counts.tolist()))
         return (

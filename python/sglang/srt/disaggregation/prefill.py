@@ -21,8 +21,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from array import array
 from collections import deque
+from datetime import datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, List, Optional
 
@@ -76,6 +78,7 @@ if TYPE_CHECKING:
     from sglang.srt.mem_cache.memory_pool import KVCache
 
 logger = logging.getLogger(__name__)
+_WAIT_LOG_THRESHOLD_MS = envs.SGLANG_LOG_PREFILL_WAIT_THRESHOLD_MS.get()
 
 _is_npu = is_npu()
 
@@ -535,6 +538,9 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch: ScheduleBatch,
         last_batch: Optional[ScheduleBatch],
     ) -> NextBatchPlan:
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            schedule_start = time.perf_counter()
+            waiting_before = len(self.waiting_queue)
         self.process_pending_chunked_abort()
 
         # HACK (byronhsu): reset the batch_is_full flag because we never enter update_running_batch which resets it
@@ -553,6 +559,20 @@ class SchedulerDisaggregationPrefillMixin:
         if batch:
             set_schedule_time_batch(batch)
 
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            elapsed_ms = (time.perf_counter() - schedule_start) * 1000
+            if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                logger.info(
+                    "Prefill wait: event=batch_schedule elapsed_ms=%.3f "
+                    "waiting_before=%d waiting_after=%d batch_size=%d "
+                    "last_batch_iter=%s, server time: %s",
+                    elapsed_ms,
+                    waiting_before,
+                    len(self.waiting_queue),
+                    len(batch.reqs) if batch is not None else 0,
+                    last_batch.forward_iter if last_batch is not None else None,
+                    datetime.now().isoformat(timespec="milliseconds"),
+                )
         return NextBatchPlan(batch_to_run=batch, running_batch=running_batch)
 
     @torch.no_grad()
@@ -669,7 +689,22 @@ class SchedulerDisaggregationPrefillMixin:
         )
 
         if copy_done is not None:
+            if _WAIT_LOG_THRESHOLD_MS > 0:
+                start = time.perf_counter()
             copy_done.synchronize()
+            if _WAIT_LOG_THRESHOLD_MS > 0:
+                elapsed_ms = (time.perf_counter() - start) * 1000
+                if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                    logger.info(
+                        "Prefill wait: event=copy_done elapsed_ms=%.3f "
+                        "batch_iter=%s batch_size=%d, server time: %s",
+                        elapsed_ms,
+                        batch.forward_iter,
+                        len(batch.reqs),
+                        datetime.now().isoformat(timespec="milliseconds"),
+                    )
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            result_start = time.perf_counter()
         if result.routed_experts_output is not None:
             result.routed_experts_output.finalize()
             result.routed_experts_output = None
@@ -808,6 +843,17 @@ class SchedulerDisaggregationPrefillMixin:
                     self.send_kv_chunk(req, last_chunk=False, end_idx=req.tmp_end_idx)
                 req.time_stats.set_last_chunked_prefill_finish_time()
 
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            elapsed_ms = (time.perf_counter() - result_start) * 1000
+            if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                logger.info(
+                    "Prefill wait: event=batch_result_post_copy elapsed_ms=%.3f "
+                    "batch_iter=%s batch_size=%d, server time: %s",
+                    elapsed_ms,
+                    batch.forward_iter,
+                    len(batch.reqs),
+                    datetime.now().isoformat(timespec="milliseconds"),
+                )
         can_run_cuda_graph = result.can_run_cuda_graph
         self.metrics_reporter.report_prefill_stats(
             batch=batch,
@@ -1114,6 +1160,8 @@ class SchedulerDisaggregationPrefillMixin:
         """
         Send a prefilled chunk to the decode server
         """
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            send_start = time.perf_counter()
         page_size = self.token_to_kv_pool_allocator.page_size
         start_idx = req.start_send_idx
         transfer_input_len = len(req.origin_input_ids)
@@ -1252,6 +1300,20 @@ class SchedulerDisaggregationPrefillMixin:
             num_kv_tokens=end_idx - start_idx,
         )
         req.start_send_idx = end_idx
+
+        if _WAIT_LOG_THRESHOLD_MS > 0:
+            elapsed_ms = (time.perf_counter() - send_start) * 1000
+            if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                logger.info(
+                    "Prefill wait: event=pd_send_kv_chunk elapsed_ms=%.3f "
+                    "rid=%s room=%s last_chunk=%s tokens=%d, server time: %s",
+                    elapsed_ms,
+                    req.rid,
+                    req.bootstrap_room,
+                    last_chunk,
+                    end_idx - start_idx,
+                    datetime.now().isoformat(timespec="milliseconds"),
+                )
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""

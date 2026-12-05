@@ -281,6 +281,8 @@ class Envs:
     SGLANG_LOG_SCHEDULER_STATUS_TARGET = EnvStr("")
     SGLANG_LOG_SCHEDULER_STATUS_INTERVAL = EnvFloat(60.0)
     SGLANG_LOG_DISAGG_DECODE_BATCH_TIMING = EnvBool(False)
+    # Log slow Prefill/HiCache waits at or above this many ms. 0 disables timing.
+    SGLANG_LOG_PREFILL_WAIT_THRESHOLD_MS = EnvInt(50)
 
     # IPC
     SGLANG_USE_PICKLE_IPC = EnvBool(True)
