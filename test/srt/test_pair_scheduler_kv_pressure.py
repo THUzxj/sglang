@@ -62,6 +62,7 @@ def test_release_req_can_transfer_pressure_victim_to_radix(monkeypatch):
 
 def test_radix_evictable_pause_detaches_pd_req_without_cpu_offload(monkeypatch):
     scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.metrics_reporter = MagicMock()
     scheduler.disaggregation_mode = DisaggregationMode.DECODE
     scheduler.tree_cache = object()
 
@@ -91,6 +92,7 @@ def test_radix_evictable_pause_detaches_pd_req_without_cpu_offload(monkeypatch):
 
 def test_radix_evictable_pause_pins_mamba_checkpoint_on_host(monkeypatch):
     scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.metrics_reporter = MagicMock()
     scheduler.disaggregation_mode = DisaggregationMode.DECODE
     scheduler.token_to_kv_pool_allocator = SimpleNamespace(page_size=16)
     host_pool = SimpleNamespace(available_size=lambda: 100)
@@ -298,17 +300,86 @@ def test_radix_pause_is_deferred_until_decode_result_commit(monkeypatch):
     assert scheduler.metrics_reporter.num_paused_reqs == 0
 
 
-def test_local_cache_resume_restores_pending_token_and_radix_ownership(monkeypatch):
+def test_local_compact_resume_waits_for_a_free_slot_on_every_rank(monkeypatch):
+    scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.disaggregation_mode = DisaggregationMode.DECODE
+    scheduler.max_running_requests = 4
+    scheduler.server_args = SimpleNamespace(
+        context_engineering_compact_decode_max_batch_size=4,
+        context_engineering_decode_attention_token_budget=None,
+        context_engineering_compact_attention_cost_ratio=1.0,
+    )
+    scheduler.metrics_reporter = MagicMock()
+    scheduler.waiting_queue = []
+    monkeypatch.setattr(scheduler, "_gpu_resident_compact_pause_enabled", lambda: False)
+    monkeypatch.setattr(scheduler, "_radix_evictable_compact_pause_enabled", lambda: True)
+    monkeypatch.setattr(scheduler_module, "can_resume_compact_req", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        scheduler_module,
+        "select_decode_keep_indices",
+        lambda reqs, *args, **kwargs: range(len(reqs)),
+    )
+
+    compact_reqs = [
+        SimpleNamespace(
+            rid=f"compact-{index}",
+            req_pool_idx=None,
+            is_context_engineering_paused=True,
+            is_context_engineering_cache_paused=True,
+            context_engineering_pause_node=index,
+            context_engineering_pause_committed_len=16,
+        )
+        for index in range(3)
+    ]
+    scheduler.paused_compact_queue = compact_reqs.copy()
+    queue = decode_module.DecodePreallocQueue.__new__(decode_module.DecodePreallocQueue)
+    queue.pending_compact_resumes = {}
+    queue.req_to_token_pool = SimpleNamespace(available_size=lambda: 2)
+    queue.tree_cache = MagicMock()
+    queue.tree_cache._all_reduce_attn_groups.side_effect = lambda slots, op: slots.zero_()
+    queue.restore_cache_paused_req = MagicMock(side_effect=[False, True])
+    scheduler.disagg_decode_prealloc_queue = queue
+    build_batch = MagicMock()
+    monkeypatch.setattr(scheduler, "_build_gpu_resident_decode_batch", build_batch)
+    batch = MagicMock()
+    batch.reqs = []
+    batch.is_empty.return_value = False
+
+    assert scheduler._resume_paused_compacts(batch) is batch
+    queue.restore_cache_paused_req.assert_not_called()
+    assert scheduler.paused_compact_queue == compact_reqs
+
+    queue.tree_cache._all_reduce_attn_groups.side_effect = (
+        lambda slots, op: slots.fill_(1)
+    )
+    assert scheduler._resume_paused_compacts(batch) is batch
+    attempted = [
+        call.args[0] for call in queue.restore_cache_paused_req.call_args_list
+    ]
+    assert attempted == compact_reqs[:2]
+    build_batch.assert_called_once_with([compact_reqs[1]])
+    assert scheduler.paused_compact_queue == [compact_reqs[0], compact_reqs[2]]
+    assert compact_reqs[1].is_context_engineering_paused is False
+    assert queue.tree_cache._all_reduce_attn_groups.call_count == 2
+
+
+@pytest.mark.parametrize("shortfall", [None, "local", "peer"])
+def test_local_cache_resume_preserves_radix_ownership(monkeypatch, shortfall):
     node_id = 7
+    host_tokens = 16 if shortfall else 0
+    committed_len = 16 + host_tokens
     mamba_match = SimpleNamespace(best_match_node=node_id)
     full_match = SimpleNamespace(
-        device_indices=torch.arange(2, dtype=torch.int64),
-        host_hit_length=0,
+        device_indices=torch.arange(16, dtype=torch.int64),
+        host_hit_length=host_tokens,
         last_device_node=node_id,
     )
-    matches = iter((mamba_match, full_match))
     monkeypatch.setattr(
-        decode_module, "match_prefix_for_req", lambda *args, **kwargs: next(matches)
+        decode_module,
+        "match_prefix_for_req",
+        lambda *args, match_full_kv_only=False, **kwargs: (
+            full_match if match_full_kv_only else mamba_match
+        ),
     )
 
     lock = MagicMock()
@@ -323,7 +394,7 @@ def test_local_cache_resume_restores_pending_token_and_radix_ownership(monkeypat
     tree_cache = MagicMock()
     tree_cache.tree_core = tree_core
     tree_cache.inc_lock_ref.return_value = lock
-    tree_cache.full_evictable_size.return_value = 0
+    tree_cache.full_evictable_size.return_value = host_tokens
     tree_cache.mamba_evictable_size.return_value = 0
 
     mamba_pool = MagicMock()
@@ -337,9 +408,9 @@ def test_local_cache_resume_restores_pending_token_and_radix_ownership(monkeypat
     )
     req = SimpleNamespace(
         rid="local-resume",
-        origin_input_ids=[1, 2],
+        origin_input_ids=list(range(committed_len)),
         output_ids=[],
-        context_engineering_pause_committed_len=2,
+        context_engineering_pause_committed_len=committed_len,
         context_engineering_pause_pending_token_id=9,
         context_engineering_pause_node=node_id,
         context_engineering_pause_host_lock=host_lock,
@@ -351,23 +422,67 @@ def test_local_cache_resume_restores_pending_token_and_radix_ownership(monkeypat
         kv_committed_len=0,
     )
 
-    queue = SimpleNamespace(
-        req_to_token_pool=req_pool,
-        token_to_kv_pool_allocator=SimpleNamespace(available_size=lambda: 0),
-        tree_cache=tree_cache,
-        _pre_alloc_fill_len=lambda actual_req: 2,
-        _required_alloc_tokens=lambda **kwargs: 0,
-        _pre_alloc=lambda *args: setattr(
-            req, "mamba_pool_idx", torch.tensor(4, dtype=torch.int64)
-        ),
-    )
+    queue = decode_module.DecodePreallocQueue.__new__(decode_module.DecodePreallocQueue)
+    queue.pending_compact_resumes = {}
+    queue.tp_rank = 0
+    queue.scheduler = SimpleNamespace(enable_decode_hicache=True)
+    tree_cache.ongoing_load_back = {}
+    queue.req_to_token_pool = req_pool
+    queue.tree_cache = tree_cache
+    queue.transfer_queue = MagicMock()
+    queue.transfer_queue._try_hicache_queue_load_back.return_value = False
+    allocator = SimpleNamespace(page_size=16, available_size=MagicMock())
+    allocator.available_size.return_value = 0
+    queue.token_to_kv_pool_allocator = allocator
 
-    restored = decode_module.DecodePreallocQueue.restore_cache_paused_req(queue, req)
+    def preallocate(*args):
+        req.mamba_pool_idx = torch.tensor(4, dtype=torch.int64)
+        return torch.empty(0, dtype=torch.int64)
 
-    assert restored is True
+    queue._pre_alloc = MagicMock(side_effect=preallocate)
+    release = MagicMock()
+    monkeypatch.setattr(decode_module, "release_kv_cache", release)
+    req.detach_gpu_state_for_cache_pause = MagicMock()
+
+    if shortfall:
+        # The estimate admits the request. After preallocation a rank still
+        # lacks one page, even though no new KV was allocated for the request.
+        allocator.available_size.side_effect = [0, 0 if shortfall == "local" else 16]
+        if shortfall == "peer":
+
+            def reduce_capacity(flag, op):
+                if tree_cache._all_reduce_attn_groups.call_count == 2:
+                    flag.zero_()
+
+            tree_cache._all_reduce_attn_groups.side_effect = reduce_capacity
+
+        assert queue.restore_cache_paused_req(req) is False
+        release.assert_called_once_with(req, tree_cache, is_insert=False)
+        req.detach_gpu_state_for_cache_pause.assert_called_once_with(committed_len)
+        tree_cache.dec_host_lock_refs.assert_not_called()
+        queue.transfer_queue._try_hicache_queue_load_back.assert_not_called()
+        assert req.context_engineering_pause_host_lock is host_lock
+        assert req.is_context_engineering_cache_paused is True
+        allocator.available_size.side_effect = None
+        allocator.available_size.return_value = host_tokens
+
+    if host_tokens:
+        assert queue.restore_cache_paused_req(req) is False
+        pending = queue.pending_compact_resumes[req.rid]
+        assert pending.hicache_restore_status == decode_module.HiCacheRestoreResult.PENDING
+        assert queue.restore_cache_paused_req(req) is False
+        tree_cache.dec_host_lock_refs.assert_not_called()
+        mamba_pool.copy_from.assert_not_called()
+        pending.hicache_restore_status = decode_module.HiCacheRestoreResult.READY
+        queue.advance_compact_resumes()
+        assert queue.compact_resume_ready(req)
+
+    assert queue.restore_cache_paused_req(req) is True
+    assert not queue.pending_compact_resumes
+
     assert req.output_ids == [9]
-    assert req.cache_protected_len == 2
-    assert req.kv_committed_len == 2
+    assert req.cache_protected_len == committed_len
+    assert req.kv_committed_len == committed_len
     assert req.is_context_engineering_cache_paused is False
-    tree_cache.dec_host_lock_ref.assert_called_once_with(node_id, host_lock)
+    tree_cache.dec_host_lock_refs.assert_called_once_with(host_lock)
     mamba_pool.copy_from.assert_called_once()

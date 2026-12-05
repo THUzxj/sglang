@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from enum import Enum
+from datetime import datetime
 from typing import TYPE_CHECKING, Any, List, Optional, Sequence
 
 import torch
@@ -204,7 +205,10 @@ class DecodeHiCachePreallocMixin:
             return 0
         return sum(
             dr.prefix_match.restore_token_count
-            for dr in self.transfer_queue.queue
+            for dr in (
+                *self.transfer_queue.queue,
+                *self.pending_compact_resumes.values(),
+            )
             if dr.prefix_match is not None
             and dr.hicache_restore_status == HiCacheRestoreResult.PENDING
             and dr.hicache_restored_node is None
@@ -292,6 +296,10 @@ class DecodeHiCacheTransferMixin:
             match_full_kv_only=pm.match_full_kv_only,
             update_req=False,
         )
+        load_queue = self.tree_cache.cache_controller.load_queue
+        queued_before = len(load_queue)
+        if getattr(rematch, "mamba_host_hit_length", 0):
+            dr.req.mamba_host_hit_length = rematch.mamba_host_hit_length
         loaded_indices, _ = self.tree_cache.init_load_back(
             InitLoadBackParams(
                 best_match_node=rematch.best_match_node,
@@ -370,63 +378,81 @@ class DecodeHiCacheTransferMixin:
         lock_result = self.tree_cache.inc_lock_ref(dr.hicache_restored_node)
         dr.hicache_restored_lock_params = lock_result.to_dec_params()
 
-        if len(loaded_indices) == 0:
-            # Whole prefix already on device; no DMA needed.
+        if len(loaded_indices) == 0 and len(load_queue) == queued_before:
+            # A Mamba-only load can enqueue DMA with zero FULL KV indices.
             dr.hicache_restore_status = HiCacheRestoreResult.READY
             return False
         return True
 
     def _process_hicache_local_restores(self, decode_reqs: List[DecodeRequest]) -> None:
-        if not hasattr(self.tree_cache, "is_load_back_event_done"):
+        if not decode_reqs or not hasattr(self.tree_cache, "is_load_back_event_done"):
             return
 
-        # Filter once: keep only PENDING reqs that still need restore work;
-        # trivially-done reqs (no prefix_match / nothing to restore) flip to READY.
+        controller = self.tree_cache.cache_controller
+        counter = controller.layer_done_counter
+        # ACK objects have a per-submission event, unlike the producer ring
+        # slots. The ACK queue is retired by collective loading_check().
+        active_acks = {id(ack) for ack in controller.ack_load_queue}
         active: List[DecodeRequest] = []
         for dr in decode_reqs:
+            if dr.hicache_load_ack is not None:
+                if id(dr.hicache_load_ack) not in active_acks:
+                    dr.hicache_load_ack = None
+                    if dr.hicache_restore_status == HiCacheRestoreResult.PENDING:
+                        dr.hicache_restore_status = HiCacheRestoreResult.READY
+                continue
             if dr.hicache_restore_status != HiCacheRestoreResult.PENDING:
                 continue
-            pm = dr.prefix_match
-            if pm is None or not pm.needs_local_restore:
+            if dr.compact_resume_cancelled:
                 dr.hicache_restore_status = HiCacheRestoreResult.READY
                 continue
-            active.append(dr)
-
-        # Phase A: advance in-flight DMAs to READY.
-        for dr in active:
-            if (
-                dr.hicache_restored_node is not None
-                and self.tree_cache.is_load_back_event_done(
-                    dr.hicache_load_consumer_index
-                )
-            ):
+            pm = dr.prefix_match
+            if pm is None:
                 dr.hicache_restore_status = HiCacheRestoreResult.READY
+            elif not pm.needs_local_restore:
+                # Prefix matching may see mappings installed by a previous
+                # in-flight load. Its stream is ordered, so wait for the last
+                # currently submitted ACK before using these device indices.
+                if controller.ack_load_queue:
+                    dr.hicache_load_ack = controller.ack_load_queue[-1]
+                else:
+                    dr.hicache_restore_status = HiCacheRestoreResult.READY
+            else:
+                active.append(dr)
 
-        # Phase B: queue new load_back ops if the next slot is free.
-        # The (producer_index + 1) check ensures we never overwrite a still-in-flight slot:
-        # if a previous req holds that slot and isn't done, its event won't be signaled.
-        counter = self.tree_cache.cache_controller.layer_done_counter
+        if not active:
+            return
         if not self.tree_cache.is_load_back_event_done(
             (counter.producer_index + 1) % counter.num_counters
         ):
             return
-        queued = [
-            dr
-            for dr in active
-            if dr.hicache_restored_node is None
-            and self._try_hicache_queue_load_back(dr)
-        ]
-        if not queued:
-            return
 
-        # Phase C: kick off merged DMA, bind consumer_index for Phase A polling next tick.
-        consumer_index = self.tree_cache.ready_to_load_host_cache()
-        if consumer_index < 0:
-            for dr in queued:
+        prepared = []
+        for dr in active:
+            queued = self._try_hicache_queue_load_back(dr)
+            if queued or dr.hicache_restore_status != HiCacheRestoreResult.PENDING:
+                prepared.append(dr)
+        if controller.load_queue:
+            consumer_index = self.tree_cache.ready_to_load_host_cache()
+            assert consumer_index >= 0
+        # Rematching can reuse mappings installed by another request, even
+        # within this scheduler iteration. Bind those dependencies as well.
+        for dr in prepared:
+            if controller.ack_load_queue:
+                dr.hicache_load_ack = controller.ack_load_queue[-1]
+                if dr.hicache_restore_status != HiCacheRestoreResult.FAILED:
+                    dr.hicache_restore_status = HiCacheRestoreResult.PENDING
+                if dr.compact_resume_started_at and self.tp_rank == 0:
+                    logger.info(
+                        "Compact cache resume submitted rid=%s kv_host_tokens=%d "
+                        "mamba_host=%d, server time: %s",
+                        dr.req.rid,
+                        dr.prefix_match.restore_token_count,
+                        dr.prefix_match.mamba_host_hit_length,
+                        datetime.now().isoformat(timespec="milliseconds"),
+                    )
+            elif dr.hicache_restore_status != HiCacheRestoreResult.FAILED:
                 dr.hicache_restore_status = HiCacheRestoreResult.READY
-            return
-        for dr in queued:
-            dr.hicache_load_consumer_index = consumer_index
 
     def _commit_hicache_local_restore_to_req(self, decode_req: DecodeRequest) -> None:
         prefix_match = decode_req.prefix_match

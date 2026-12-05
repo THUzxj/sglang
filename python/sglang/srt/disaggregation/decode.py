@@ -24,6 +24,7 @@ import logging
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -278,7 +279,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
 @dataclass
 class DecodeRequest:
     req: Req
-    kv_receiver: CommonKVReceiver
+    kv_receiver: Optional[CommonKVReceiver]
     waiting_for_input: bool = False
     metadata_buffer_index: int = -1
     is_rebootstrap: bool = False
@@ -293,6 +294,10 @@ class DecodeRequest:
     hicache_restored_lock_params: Optional[DecLockRefParams] = None
     hicache_load_consumer_index: int = -1
     hicache_restore_status: HiCacheRestoreResult = HiCacheRestoreResult.PENDING
+    hicache_load_ack: Any = None
+    compact_resume_started_at: float = 0.0
+    compact_resume_cancelled: bool = False
+    compact_resume_committed: bool = False
 
     @property
     def seqlen(self) -> int:
@@ -353,6 +358,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # Queue for requests pending pre-allocation
         self.queue: List[DecodeRequest] = []
         self.retracted_queue: List[Req] = []
+        self.pending_compact_resumes: Dict[str, DecodeRequest] = {}
         self.pending_reqs: List[DecodeRequest] = []
         self._ensure_retry_count: Dict[str, int] = {}
         self._max_ensure_retries: int = 15  # scheduling cycles
@@ -745,15 +751,33 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         self.add(req, is_rebootstrap=True, is_cache_resume=True)
 
-    def restore_cache_paused_req(self, req: Req) -> bool:
-        """Restore a paused compact locally, without a PD prefill handshake.
+    def _compact_resume_min_across_ranks(self, local_value: int) -> int:
+        # HiCache load-back completion is collective across attention ranks.
+        value = torch.tensor(local_value, dtype=torch.int, device="cpu")
+        self.tree_cache._all_reduce_attn_groups(value, torch.distributed.ReduceOp.MIN)
+        return int(value.item())
 
-        This path is deliberately separate from add_cache_resume: that method
-        sets is_rebootstrap and always submits a prefill recomputation.
-        """
+    def compact_resume_free_req_slots(self) -> int:
+        return self._compact_resume_min_across_ranks(
+            self.req_to_token_pool.available_size()
+        )
+
+    def _compact_resume_has_capacity(self, local_capacity: bool) -> bool:
+        return bool(self._compact_resume_min_across_ranks(int(local_capacity)))
+
+    def restore_cache_paused_req(self, req: Req) -> bool:
+        """Prepare a local resume or admit it after asynchronous restore."""
+        if req.rid in self.pending_compact_resumes:
+            pending = self.pending_compact_resumes[req.rid]
+            if not self.compact_resume_ready(req):
+                return False
+            self._finish_cache_paused_resume(pending)
+            del self.pending_compact_resumes[req.rid]
+            return True
+
         length = req.context_engineering_pause_committed_len
         node_id = req.context_engineering_pause_node
-        if length <= 0 or node_id is None or self.req_to_token_pool.available_size() < 1:
+        if length <= 0 or node_id is None:
             return False
 
         all_token_ids = req.origin_input_ids + req.output_ids
@@ -780,17 +804,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         mamba_match = match_prefix_for_req(
             self.tree_cache, req, token_ids, include_req=True
         )
-        if mamba_match.best_match_node != node_id:
-            return False
-        mamba_component = self.tree_cache.tree_core.get_component_device_value(
-            node_id, ComponentType.MAMBA
+        tree_core = self.tree_cache.tree_core
+        has_mamba_checkpoint = mamba_match.best_match_node == node_id and (
+            tree_core.get_component_device_value(node_id, ComponentType.MAMBA)
+            is not None
+            or tree_core.component_has_host_value_only(node_id, ComponentType.MAMBA)
         )
-        mamba_on_host = self.tree_cache.tree_core.component_has_host_value_only(
-            node_id, ComponentType.MAMBA
-        )
-        if mamba_component is None and not mamba_on_host:
-            return False
-
         full_match = match_prefix_for_req(
             self.tree_cache,
             req,
@@ -801,9 +820,6 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         prefix_len = len(full_match.device_indices)
         total_prefix_len = prefix_len + full_match.host_hit_length
         fill_len = self._pre_alloc_fill_len(req)
-        if total_prefix_len != length or fill_len != length:
-            return False
-
         pool = self.req_to_token_pool
         required_mamba_slots = 1
         if pool.enable_mamba_extra_buffer:
@@ -812,20 +828,12 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 if pool.enable_mamba_extra_buffer_lazy
                 else pool.mamba_ping_pong_track_buffer_size
             )
-        if (
-            pool.mamba_allocator.available_size()
-            + self.tree_cache.mamba_evictable_size()
-            < required_mamba_slots
-        ):
-            return False
-
         pm = DecodePrefixMatch(
             prefix_indices=full_match.device_indices,
             l2_host_hit_length=full_match.host_hit_length,
             l3_storage_hit_length=0,
             last_device_node=full_match.last_device_node,
             match_full_kv_only=False,
-            mamba_host_hit_length=int(mamba_on_host),
         )
         lock = self.tree_cache.inc_lock_ref(full_match.last_device_node)
         req.radix_lock_node = full_match.last_device_node
@@ -833,93 +841,193 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         req.swa_uuid_for_lock = lock.swa_uuid_for_lock
         req.skip_lock_node_ids = lock.skip_lock_node_ids
         allocated = False
+        retained = False
         try:
             needed = self._required_alloc_tokens(
                 fill_len=length, prefix_len=prefix_len
             )
             available = self.token_to_kv_pool_allocator.available_size()
-            if available + self.tree_cache.full_evictable_size() < needed:
-                return False
-            if (
-                self._pre_alloc(req, full_match.device_indices, prefix_len, length)
-                is None
+            mamba_available = (
+                pool.mamba_allocator.available_size()
+                + self.tree_cache.mamba_evictable_size()
+            )
+            reserved_tokens = self._hicache_pending_restore_tokens()
+            if not self._compact_resume_has_capacity(
+                has_mamba_checkpoint
+                and total_prefix_len == fill_len == length
+                and pool.available_size() >= 1
+                and mamba_available >= required_mamba_slots
+                and available + self.tree_cache.full_evictable_size()
+                >= needed + reserved_tokens
             ):
-                self.req_to_token_pool.free(req)
+                return False
+            allocated = (
+                self._pre_alloc(req, full_match.device_indices, prefix_len, length)
+                is not None
+            )
+            if allocated:
+                # The complete prefix belongs to the radix cache. Rollback
+                # must not treat the unrestored portion as request-owned KV.
+                req.cache_protected_len = length
+                req.radix_lock_prefix_len = length
+            else:
+                pool.free_mamba_cache(req)
+                pool.free(req)
                 req.kv = None
                 req.kv_committed_len = 0
+
+            # Preallocation only allocates the request state here. Check the
+            # actual KV capacity after eviction before attempting load-back.
+            if not self._compact_resume_has_capacity(
+                allocated
+                and self.token_to_kv_pool_allocator.available_size()
+                >= needed + reserved_tokens
+            ):
                 return False
-            allocated = True
-            # [0, length) is still owned by the locked radix node. Mark it as
-            # protected exactly as pop_preallocated does for ordinary
-            # decode-side prefix reuse, so request completion/rollback cannot
-            # free the shared KV pages as request-private allocations.
-            req.cache_protected_len = length
-            req.radix_lock_prefix_len = length
 
             # _pre_alloc may evict the checkpoint to make room for the active
             # state. Re-evaluate Mamba residency after that eviction.
-            mamba_on_host = self.tree_cache.tree_core.component_has_host_value_only(
+            mamba_on_host = tree_core.component_has_host_value_only(
                 node_id, ComponentType.MAMBA
             )
             pm.mamba_host_hit_length = int(mamba_on_host)
 
-            if pm.needs_local_restore:
-                dr = DecodeRequest(req=req, kv_receiver=None, prefix_match=pm)
-                queued = self.transfer_queue._try_hicache_queue_load_back(dr)
-                if dr.hicache_restore_status == HiCacheRestoreResult.FAILED:
-                    raise RuntimeError(f"Local cache restore failed for {req.rid}")
-                if queued:
-                    consumer_index = self.tree_cache.ready_to_load_host_cache()
-                    deadline = time.monotonic() + 30
-                    while consumer_index >= 0 and not self.tree_cache.is_load_back_event_done(
-                        consumer_index
-                    ):
-                        if time.monotonic() >= deadline:
-                            raise TimeoutError(f"Local cache restore timed out for {req.rid}")
-                        time.sleep(0.001)
-                self.transfer_queue._commit_hicache_local_restore_to_req(dr)
+            pending = DecodeRequest(
+                req=req,
+                kv_receiver=None,
+                prefix_match=pm,
+                compact_resume_started_at=time.monotonic(),
+            )
+            # L1 hits can proceed directly unless another load batch may still
+            # be materializing the matched prefix.
+            if self._compact_resume_has_capacity(
+                not pm.needs_local_restore and not self.tree_cache.ongoing_load_back
+            ):
+                pending.hicache_restore_status = HiCacheRestoreResult.READY
+                self._finish_cache_paused_resume(pending)
+                retained = True
+                return True
 
-            # The checkpoint belongs to radix; decoding must use its own slot.
-            source = self.tree_cache.tree_core.get_component_device_value(
-                node_id, ComponentType.MAMBA
-            )
-            if source is None:
-                raise RuntimeError(f"Mamba checkpoint missing after restore for {req.rid}")
-            if pool.mamba_ckpt_pool is not None:
-                pool.mamba_ckpt_pool.load_to_active(
-                    pool.mamba_pool, source, req.mamba_pool_idx.view(-1)
+            self.pending_compact_resumes[req.rid] = pending
+            retained = True
+            if self.tp_rank == 0:
+                logger.info(
+                    "Compact cache resume queued rid=%s kv_host_tokens=%d "
+                    "mamba_host=%d",
+                    req.rid, pm.restore_token_count, pm.mamba_host_hit_length,
                 )
-            else:
-                translate = pool.translate_mamba_indices
-                pool.mamba_pool.copy_from(
-                    translate(source), translate(req.mamba_pool_idx.view(-1))
-                )
-            req.mamba_needs_clear = False
-            req.kv_committed_len = length
-            req.is_retracted = False
-            req.is_context_engineering_cache_paused = False
-            req.context_engineering_pause_committed_len = 0
-            req.context_engineering_pause_pending_token_id = None
-            self.tree_cache.dec_host_lock_refs(req.context_engineering_pause_host_lock)
-            req.context_engineering_pause_host_lock = None
-            req.context_engineering_pause_node = None
-            logger.info(
-                "Compact local cache resume rid=%s committed_len=%d "
-                "kv_host_tokens=%d mamba_host=%d prefill_recompute=0",
-                req.rid,
-                length,
-                full_match.host_hit_length,
-                int(mamba_on_host),
-            )
-            return True
-        except Exception:
-            if allocated:
-                release_kv_cache(req, self.tree_cache, is_insert=False)
-                req.detach_gpu_state_for_cache_pause(length)
-            raise
+            return False
         finally:
             if not allocated:
                 self.tree_cache._dec_req_lock(req)
+            elif not retained:
+                release_kv_cache(req, self.tree_cache, is_insert=False)
+                req.detach_gpu_state_for_cache_pause(length)
+
+    def compact_resume_ready(self, req: Req) -> bool:
+        pending = self.pending_compact_resumes.get(req.rid)
+        return (
+            pending is not None
+            and not pending.compact_resume_cancelled
+            and pending.hicache_restore_status == HiCacheRestoreResult.READY
+            and pending.compact_resume_committed
+        )
+
+    def _commit_compact_restore(self, pending: DecodeRequest) -> None:
+        if not pending.compact_resume_committed:
+            if pending.prefix_match.needs_local_restore:
+                self.transfer_queue._commit_hicache_local_restore_to_req(pending)
+            pending.compact_resume_committed = True
+
+    def _finish_cache_paused_resume(self, pending: DecodeRequest) -> None:
+        req = pending.req
+        pm = pending.prefix_match
+        length = req.context_engineering_pause_committed_len
+        node_id = req.context_engineering_pause_node
+        pool = self.req_to_token_pool
+        tree_core = self.tree_cache.tree_core
+        self._commit_compact_restore(pending)
+        # The checkpoint belongs to radix; decoding must use its own slot.
+        source = tree_core.get_component_device_value(node_id, ComponentType.MAMBA)
+        if source is None:
+            raise RuntimeError(f"Mamba checkpoint missing after restore for {req.rid}")
+        if pool.mamba_ckpt_pool is not None:
+            pool.mamba_ckpt_pool.load_to_active(
+                pool.mamba_pool, source, req.mamba_pool_idx.view(-1)
+            )
+        else:
+            translate = pool.translate_mamba_indices
+            pool.mamba_pool.copy_from(
+                translate(source), translate(req.mamba_pool_idx.view(-1))
+            )
+        req.mamba_needs_clear = False
+        req.kv_committed_len = length
+        req.is_retracted = False
+        req.is_context_engineering_cache_paused = False
+        req.context_engineering_pause_committed_len = 0
+        req.context_engineering_pause_pending_token_id = None
+        self.tree_cache.dec_host_lock_refs(req.context_engineering_pause_host_lock)
+        req.context_engineering_pause_host_lock = None
+        req.context_engineering_pause_node = None
+        logger.info(
+            "Compact local cache resume rid=%s committed_len=%d "
+            "kv_host_tokens=%d mamba_host=%d prefill_recompute=0",
+            req.rid,
+            length,
+            pm.l2_host_hit_length,
+            pm.mamba_host_hit_length,
+        )
+
+    def release_compact_resume(self, pending: DecodeRequest) -> None:
+        """Release request-local allocations, preserving the paused checkpoint."""
+        req = pending.req
+        length = req.context_engineering_pause_committed_len
+        self.transfer_queue._clean_hicache_prefetch_resources(pending)
+        release_kv_cache(req, self.tree_cache, is_insert=False)
+        req.detach_gpu_state_for_cache_pause(length)
+        del self.pending_compact_resumes[req.rid]
+
+    def advance_compact_resumes(self) -> None:
+        """Finalize ready requests; clean up cancelled restores after their ACK."""
+        for pending in list(self.pending_compact_resumes.values()):
+            req = pending.req
+            status = pending.hicache_restore_status
+            if pending.hicache_load_ack is not None:
+                continue
+            if status == HiCacheRestoreResult.PENDING:
+                # Queued restores may legitimately wait for a producer slot.
+                continue
+            if pending.compact_resume_cancelled:
+                self.release_compact_resume(pending)
+                self.tree_cache.dec_host_lock_refs(req.context_engineering_pause_host_lock)
+                req.context_engineering_pause_host_lock = None
+                req.context_engineering_pause_node = None
+                req.context_engineering_pause_pending_token_id = None
+                req.context_engineering_pause_committed_len = 0
+                req.is_context_engineering_cache_paused = False
+                continue
+            if status == HiCacheRestoreResult.FAILED:
+                self.release_compact_resume(pending)
+                raise RuntimeError(f"Local cache restore failed for {req.rid}")
+            if not pending.compact_resume_committed:
+                self._commit_compact_restore(pending)
+                if self.tp_rank == 0:
+                    logger.info(
+                        "Compact cache resume ready rid=%s elapsed_ms=%.3f, server time: %s",
+                        req.rid,
+                        (time.monotonic() - pending.compact_resume_started_at) * 1000,
+                        datetime.now().isoformat(timespec="milliseconds"),
+                    )
+
+    def drain_compact_resumes(self) -> None:
+        """Reclaim local resume allocations after the load stream is drained."""
+        for pending in list(self.pending_compact_resumes.values()):
+            if pending.compact_resume_cancelled:
+                pending.hicache_load_ack = None
+                pending.hicache_restore_status = HiCacheRestoreResult.READY
+            else:
+                self.release_compact_resume(pending)
+        self.advance_compact_resumes()
 
     @staticmethod
     def _rebootstrap_prefill_len(req: Req) -> int:
@@ -1680,6 +1788,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         return (
             len(self.scheduler.running_batch.reqs)
             + len(self.transfer_queue.queue)
+            + len(self.pending_compact_resumes)
             + len(self.scheduler.waiting_queue)
             + extra_reserved_reqs
         )
@@ -2386,17 +2495,21 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         kv_manager._staging_handler = self.staging_handler
 
     def pop_transferred(self, rids_to_check: Optional[List[str]] = None) -> List[Req]:
+        prealloc = self.scheduler.disagg_decode_prealloc_queue
+        if self.scheduler.enable_decode_hicache:
+            if self.scheduler.ps.pp_size > 1:
+                self.tree_cache.loading_check()
+            restore_requests = [
+                decode_req
+                for decode_req in self.queue
+                if rids_to_check is None or decode_req.req.rid in rids_to_check
+            ]
+            restore_requests.extend(prealloc.pending_compact_resumes.values())
+            self._process_hicache_local_restores(restore_requests)
+            prealloc.advance_compact_resumes()
+
         if not self.queue:
             return []
-
-        if self.scheduler.enable_decode_hicache:
-            self._process_hicache_local_restores(
-                [
-                    decode_req
-                    for decode_req in self.queue
-                    if rids_to_check is None or decode_req.req.rid in rids_to_check
-                ]
-            )
 
         if self.enable_staging:
             polls = self._poll_with_staging()
@@ -2410,6 +2523,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 continue
 
             hicache_restore_status = decode_req.hicache_restore_status
+            if decode_req.hicache_load_ack is not None:
+                continue
             if (
                 poll == KVPoll.Failed
                 or hicache_restore_status == HiCacheRestoreResult.FAILED
@@ -2815,24 +2930,21 @@ class SchedulerDisaggregationDecodeMixin:
             can_resume=can_resume
         )
         self.waiting_queue.extend(resumed_reqs)
-        if len(self.disagg_decode_prealloc_queue.retracted_queue) > 0:
-            # if there are still retracted requests, we do not allocate new requests
-            return
-
         if not hasattr(self, "polling_count"):
             self.polling_count = 0
             self.polling_interval = get_disagg().disaggregation_decode_polling_interval
 
         self.polling_count = (self.polling_count + 1) % self.polling_interval
 
-        if self.polling_count % self.polling_interval == 0:
-            req_conns, _ = self.disagg_decode_prealloc_queue.pop_preallocated()
+        prealloc = self.disagg_decode_prealloc_queue
+        poll_due = self.polling_count % self.polling_interval == 0
+        if poll_due and not prealloc.retracted_queue:
+            req_conns, _ = prealloc.pop_preallocated()
             self.disagg_decode_transfer_queue.extend(req_conns)
-            transferred_reqs = (
-                self.disagg_decode_transfer_queue.pop_transferred()
-            )  # the requests which kv has arrived
+
+        if poll_due or prealloc.pending_compact_resumes:
+            transferred_reqs = self.disagg_decode_transfer_queue.pop_transferred()
             if self.enable_hisparse:
                 for req in transferred_reqs:
-                    # Direct-to-host: KV data already in host pool, skip staging
                     self.hisparse_coordinator.admit_request_direct(req)
             self.waiting_queue.extend(transferred_reqs)

@@ -150,6 +150,7 @@ class TestDecodeQueueCleanup(CustomTestCase):
             kv_receiver=receiver,
             metadata_buffer_index=3,
             hicache_restore_status=HiCacheRestoreResult.READY,
+            hicache_load_ack=None,
         )
 
         queue = DecodeTransferQueue.__new__(DecodeTransferQueue)
@@ -201,10 +202,12 @@ class TestDecodeQueueCleanup(CustomTestCase):
         scheduler.ps = ParallelState.trivial()
         scheduler.running_mbs = []
         scheduler.waiting_queue = []
+        scheduler.paused_compact_queue = []
+        scheduler.pending_compact_pause_queue = []
         scheduler.grammar_manager = SimpleNamespace(grammar_queue=[])
         scheduler.disaggregation_mode = DisaggregationMode.DECODE
         scheduler.disagg_decode_prealloc_queue = SimpleNamespace(
-            queue=[], retracted_queue=[object()]
+            queue=[], retracted_queue=[object()], pending_compact_resumes={}
         )
         scheduler.disagg_decode_transfer_queue = SimpleNamespace(queue=[])
         scheduler.decode_offload_manager = None

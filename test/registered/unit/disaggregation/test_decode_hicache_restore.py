@@ -55,7 +55,73 @@ class TestDecodeHiCacheRestore(unittest.TestCase):
             hicache_restored_node=None,
             hicache_restored_lock_params=None,
             hicache_restore_status=HiCacheRestoreResult.PENDING,
+            hicache_load_ack=None,
+            compact_resume_cancelled=False,
+            compact_resume_started_at=0,
         )
+
+    def test_restore_waits_for_its_ack_without_blocking(self):
+        queue = self._make_queue()
+        dr = self._make_decode_req()
+        controller = queue.tree_cache.cache_controller
+        controller.ack_load_queue = []
+        controller.load_queue = []
+        controller.layer_done_counter.producer_index = 0
+        controller.layer_done_counter.num_counters = 3
+        queue.tree_cache.is_load_back_event_done.return_value = True
+        ack = object()
+
+        def queue_load(req):
+            controller.load_queue.append(req)
+            return True
+
+        def submit():
+            controller.load_queue.clear()
+            controller.ack_load_queue.append(ack)
+            return 1
+
+        queue._try_hicache_queue_load_back = MagicMock(side_effect=queue_load)
+        queue.tree_cache.ready_to_load_host_cache.side_effect = submit
+        queue._process_hicache_local_restores([dr])
+        self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.PENDING)
+        self.assertIs(dr.hicache_load_ack, ack)
+        queue._process_hicache_local_restores([dr])
+        queue._try_hicache_queue_load_back.assert_called_once_with(dr)
+        self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.PENDING)
+
+        # The scheduler retired this ACK; a new batch can reuse the ring slot.
+        controller.ack_load_queue[:] = [object()]
+        queue._process_hicache_local_restores([dr])
+        self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.READY)
+        self.assertIsNone(dr.hicache_load_ack)
+
+    @patch("sglang.srt.disaggregation.decode_hicache_mixin.match_prefix_for_req")
+    def test_mamba_only_restore_is_queued_even_with_empty_kv(self, mock_match_prefix):
+        queue = self._make_queue()
+        dr = self._make_decode_req()
+        dr.prefix_match.l2_host_hit_length = 0
+        dr.prefix_match.mamba_host_hit_length = 1
+        controller = queue.tree_cache.cache_controller
+        controller.load_queue = []
+        mock_match_prefix.side_effect = [
+            SimpleNamespace(
+                device_indices=torch.arange(5),
+                best_match_node="host-node", host_hit_length=0,
+                mamba_host_hit_length=1,
+            ),
+            SimpleNamespace(
+                device_indices=torch.arange(5),
+                last_device_node="restored-device-node",
+            ),
+        ]
+        def load_back(params):
+            controller.load_queue.append(object())
+            return torch.empty(0, dtype=torch.int64), "host-node"
+
+        queue.tree_cache.init_load_back.side_effect = load_back
+        queue.tree_cache.inc_lock_ref.return_value = IncLockRefResult()
+        self.assertTrue(queue._try_hicache_queue_load_back(dr))
+        self.assertEqual(dr.hicache_restore_status, HiCacheRestoreResult.PENDING)
 
     @patch("sglang.srt.disaggregation.decode_hicache_mixin.match_prefix_for_req")
     def test_load_back_uses_exact_rematched_interval(self, mock_match_prefix):

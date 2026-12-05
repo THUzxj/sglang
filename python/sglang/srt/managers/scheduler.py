@@ -3023,13 +3023,26 @@ class Scheduler(
             (time.perf_counter() - check_start) * 1000,
         )
 
+        resume_context = build_compact_resume_context(running_batch.reqs)
+        prealloc = (
+            self.disagg_decode_prealloc_queue
+            if self.disaggregation_mode == DisaggregationMode.DECODE
+            else None
+        )
+        pending = prealloc.pending_compact_resumes if prealloc is not None else {}
+        # The main may have stopped running while its compact was loading.
+        # Return the new allocations to the pool while retaining the checkpoint.
+        for req in self.paused_compact_queue:
+            if req.rid in pending and prealloc.compact_resume_ready(req):
+                if not can_resume_compact_req(req, resume_context=resume_context):
+                    prealloc.release_compact_resume(pending[req.rid])
+
         available_batch_slots = max(
             0, self.max_running_requests - len(running_batch.reqs)
         )
         if not available_batch_slots:
             return running_batch
 
-        resume_context = build_compact_resume_context(running_batch.reqs)
         runnable = [
             req
             for req in self.paused_compact_queue
@@ -3037,11 +3050,14 @@ class Scheduler(
                 req.req_pool_idx is not None
                 or getattr(req, "is_context_engineering_cache_paused", False)
             )
+            and (req.rid not in pending or prealloc.compact_resume_ready(req))
             and can_resume_compact_req(req, resume_context=resume_context)
         ]
         if not runnable:
             return running_batch
 
+        # Prefer requests that already hold a restored slot.
+        runnable.sort(key=lambda req: req.rid not in pending)
         runnable = runnable[:available_batch_slots]
         if not runnable:
             return running_batch
@@ -3067,6 +3083,14 @@ class Scheduler(
             for offset, req in enumerate(runnable, start=running_len)
             if offset in keep_set
         ]
+        selected_ids = {id(req) for req in resumed_reqs}
+        for req in self.paused_compact_queue:
+            if (
+                id(req) not in selected_ids
+                and req.rid in pending
+                and prealloc.compact_resume_ready(req)
+            ):
+                prealloc.release_compact_resume(pending[req.rid])
         if not resumed_reqs:
             return running_batch
 
@@ -3080,19 +3104,33 @@ class Scheduler(
         ]
         local_resumed_reqs = []
         pd_rebootstrap_reqs = []
+        local_resume_slots = None
         for req in cache_resumed_reqs:
             if (
                 self.disaggregation_mode == DisaggregationMode.DECODE
                 and req.context_engineering_pause_node is not None
             ):
+                # Preallocated and transferring requests also hold pool slots.
+                # All ranks must agree before skipping the collective restore.
+                already_reserved = req.rid in pending
+                if not already_reserved:
+                    if local_resume_slots is None:
+                        local_resume_slots = prealloc.compact_resume_free_req_slots()
+                    if local_resume_slots == 0:
+                        continue
                 resume_start = time.perf_counter()
-                if self.disagg_decode_prealloc_queue.restore_cache_paused_req(req):
+                committed_len = req.context_engineering_pause_committed_len
+                resumed = prealloc.restore_cache_paused_req(req)
+                if not already_reserved and (resumed or req.rid in pending):
+                    local_resume_slots -= 1
+                if resumed:
                     local_resumed_reqs.append(req)
+                if resumed or req.rid in pending:
                     self.metrics_reporter.record_context_engineering_timing(
-                        "radix_resume_local",
+                        "radix_resume_local" if resumed else "radix_resume_prepare",
                         (time.perf_counter() - resume_start) * 1000,
                         req=req,
-                        detail=f"committed_len={req.context_engineering_pause_committed_len}",
+                        detail=f"committed_len={committed_len}",
                     )
             else:
                 pd_rebootstrap_reqs.append(req)
@@ -3842,9 +3880,20 @@ class Scheduler(
         if not self.paused_compact_queue:
             return [], None
 
+        pending = (
+            self.disagg_decode_prealloc_queue.pending_compact_resumes
+            if self.disaggregation_mode == DisaggregationMode.DECODE
+            else {}
+        )
+        candidates = [
+            req for req in self.paused_compact_queue if req.rid not in pending
+        ]
+        if not candidates:
+            return [], None
+
         paused_by_pair = {
             req.context_engineering_pair_key: req
-            for req in self.paused_compact_queue
+            for req in candidates
             if req.context_engineering_pair_key
         }
         victim = None
@@ -3858,7 +3907,7 @@ class Scheduler(
                 preferred_pair_key = pair_key
                 break
         if victim is None:
-            victim = self.paused_compact_queue[-1]
+            victim = candidates[-1]
             preferred_pair_key = victim.context_engineering_pair_key
 
         self.paused_compact_queue.remove(victim)
@@ -4735,6 +4784,7 @@ class Scheduler(
                 idle &= len(self.disagg_decode_prealloc_queue.queue) == 0
                 idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
                 idle &= len(self.disagg_decode_transfer_queue.queue) == 0
+                idle &= len(self.disagg_decode_prealloc_queue.pending_compact_resumes) == 0
                 if self.decode_offload_manager is not None:
                     idle &= len(self.decode_offload_manager.ongoing_offload) == 0
 
@@ -5254,6 +5304,16 @@ class Scheduler(
         remaining_paused_compacts = []
         for req in self.paused_compact_queue:
             if recv_req.abort_all or req.rid.startswith(recv_req.rid):
+                if self.disaggregation_mode == DisaggregationMode.DECODE:
+                    prealloc = self.disagg_decode_prealloc_queue
+                    pending = prealloc.pending_compact_resumes.get(req.rid)
+                    if pending is not None:
+                        pending.compact_resume_cancelled = True
+                        req.is_context_engineering_paused = False
+                        self.ipc_channels.send_to_tokenizer.send_output(
+                            AbortReq(rid=req.rid), req
+                        )
+                        continue
                 req.is_context_engineering_paused = False
                 if req.context_engineering_pause_node is not None:
                     self.tree_cache.dec_host_lock_refs(
@@ -5449,6 +5509,14 @@ class Scheduler(
             retract_reqs.append(self.chunked_req)
 
         cache_paused_reqs = []
+        if self.disaggregation_mode == DisaggregationMode.DECODE:
+            prealloc = self.disagg_decode_prealloc_queue
+            if prealloc.pending_compact_resumes:
+                # Management operation: generation is already paused. Drain
+                # the load stream before releasing any request allocations.
+                self.tree_cache.cache_controller.load_stream.synchronize()
+                self.tree_cache.loading_check()
+                prealloc.drain_compact_resumes()
         if self.paused_compact_queue:
             for req in self.paused_compact_queue:
                 req.is_context_engineering_paused = False
