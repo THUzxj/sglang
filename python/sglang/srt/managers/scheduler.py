@@ -5186,6 +5186,14 @@ class Scheduler(
                 message=f"Request {recv_req.rid!r} was not found on this scheduler.",
             )
 
+        if not self.server_args.enable_pair_scheduler:
+            return UpdateRequestReqOutput(
+                rid=recv_req.rid,
+                success=True,
+                matched=True,
+                message="Request update skipped because pair scheduler is disabled.",
+            )
+
         all_updated_fields: List[str] = []
         all_skipped_fields: List[str] = []
         updated_locations: List[str] = []
