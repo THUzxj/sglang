@@ -7,11 +7,20 @@ and completion ordering.
 
 from __future__ import annotations
 
+import logging
+import time
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Protocol
+
+from sglang.srt.environ import envs
 
 from .metrics import VirtualL2Metrics
 from .staging import StageLease, StagePool
+
+
+logger = logging.getLogger(__name__)
+_WAIT_LOG_THRESHOLD_MS = envs.SGLANG_LOG_PREFILL_WAIT_THRESHOLD_MS.get()
 
 
 @dataclass(frozen=True)
@@ -66,13 +75,26 @@ class VirtualL2TransferEngine:
         self.metrics = metrics or VirtualL2Metrics()
 
     @staticmethod
-    def _wait_and_release(leases):
+    def _wait_and_release(leases, pool_name: str):
         if not leases:
             return
         lease = leases.pop(0)
         event = lease.last_cuda_event
         if event is not None and hasattr(event, "synchronize"):
+            if _WAIT_LOG_THRESHOLD_MS > 0:
+                start = time.perf_counter()
             event.synchronize()
+            if _WAIT_LOG_THRESHOLD_MS > 0:
+                elapsed_ms = (time.perf_counter() - start) * 1000
+                if elapsed_ms >= _WAIT_LOG_THRESHOLD_MS:
+                    logger.info(
+                        "Prefill wait: event=virtual_l2_d2h_staging elapsed_ms=%.3f "
+                        "pool=%s slots=%s, server time: %s",
+                        elapsed_ms,
+                        pool_name,
+                        lease.slot_ids,
+                        datetime.now().isoformat(timespec="milliseconds"),
+                    )
         if not lease.released:
             lease.release()
 
@@ -89,7 +111,7 @@ class VirtualL2TransferEngine:
                     except Exception as exc:
                         if not leases or exc.__class__.__name__ != "StagePoolExhausted":
                             raise
-                        self._wait_and_release(leases)
+                        self._wait_and_release(leases, chunk.pool_name)
                 leases.append(lease)
                 physical = list(lease.slot_ids)
                 mapped = StageChunk(chunk.logical_host_ids, physical, chunk.device_indices,

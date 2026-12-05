@@ -1,5 +1,8 @@
-import unittest
+import json
 import threading
+import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import torch
 import numpy as np
@@ -16,6 +19,116 @@ from sglang.srt.mem_cache.virtual_l2 import (
 
 
 class VirtualL2Test(unittest.TestCase):
+    def test_hybrid_write_timing_includes_nested_eviction_frees(self):
+        from sglang.srt.mem_cache.hicache_storage import PoolName, PoolTransfer
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_cache_controller as hybrid
+        from sglang.srt.mem_cache.virtual_l2 import write_timing
+
+        kv_pool = VirtualHostPool(VirtualPoolGeometry("kv", 1, 1, 8), dma_mode="noop")
+        mamba_pool = VirtualHostPool(
+            VirtualPoolGeometry("mamba", 1, 1, 1), dma_mode="noop"
+        )
+        old_kv = kv_pool.alloc(4)
+        old_mamba = mamba_pool.alloc(1)
+
+        def evict_mamba(size):
+            self.assertEqual(size, 1)
+            kv_pool.free(old_kv)
+            mamba_pool.free(old_mamba)
+
+        controller = hybrid.HybridCacheController.__new__(hybrid.HybridCacheController)
+        controller.mem_pool_host = SimpleNamespace(
+            alloc=kv_pool.alloc,
+            free=kv_pool.free,
+            anchor_entry=SimpleNamespace(host_pool=kv_pool),
+            entry_map={
+                PoolName.MAMBA: SimpleNamespace(
+                    host_pool=mamba_pool, host_evict_fn=evict_mamba
+                )
+            },
+        )
+        controller.write_queue = []
+        controller.start_writing = mock.Mock()
+        transfer = PoolTransfer(name=PoolName.MAMBA, device_indices=torch.tensor([1]))
+
+        with (
+            mock.patch.object(hybrid, "_WAIT_LOG_THRESHOLD_MS", 50),
+            mock.patch.object(write_timing, "perf_counter", side_effect=range(100)),
+            self.assertLogs(write_timing.logger, level="INFO") as logs,
+        ):
+            host_indices = controller.write(
+                torch.tensor([4, 5]), node_id=42, extra_pools=[transfer]
+            )
+
+        self.assertEqual(host_indices.tolist(), [4, 5])
+        self.assertEqual(transfer.host_indices.tolist(), [0])
+        controller.start_writing.assert_called_once_with()
+        self.assertIsNone(write_timing.active_write_timing.get())
+        self.assertEqual(len(logs.records), 1)
+        message = logs.records[0].getMessage()
+        self.assertIn("event=hicache_write_breakdown", message)
+        self.assertIn("node_id=42 kv_tokens=2", message)
+        detail = json.loads(message.split("detail=", 1)[1].rsplit(", server time:", 1)[0])
+        self.assertTrue(detail["submitted"])
+        self.assertEqual(
+            set(detail["phase_ms"]),
+            {
+                "kv_host_alloc",
+                "mamba_host_alloc",
+                "mamba_host_evict",
+                "mamba_host_alloc_retry",
+                "start_writing",
+            },
+        )
+        self.assertEqual(
+            detail["allocation_failures"],
+            [
+                {
+                    "pool": "mamba",
+                    "requested_slots": 1,
+                    "available_slots": 0,
+                    "largest_free_range": 0,
+                }
+            ],
+        )
+        self.assertEqual(detail["frees"]["kv"]["freed_slots"], 4)
+        self.assertEqual(detail["frees"]["kv"]["allocated_ranges_at_max"], 2)
+        self.assertEqual(detail["frees"]["mamba"]["freed_slots"], 1)
+        self.assertGreater(detail["frees"]["kv"]["allocator_ms"], 0)
+
+    def test_hybrid_write_timing_records_fragmentation_and_can_be_disabled(self):
+        from sglang.srt.mem_cache.hybrid_cache import hybrid_cache_controller as hybrid
+        from sglang.srt.mem_cache.virtual_l2 import write_timing
+
+        pool = VirtualHostPool(VirtualPoolGeometry("kv", 1, 1, 6), dma_mode="noop")
+        indices = pool.alloc(6)
+        pool.free(indices[[0, 1, 4, 5]])
+        controller = hybrid.HybridCacheController.__new__(hybrid.HybridCacheController)
+        controller.mem_pool_host = SimpleNamespace(
+            alloc=pool.alloc, anchor_entry=SimpleNamespace(host_pool=pool)
+        )
+        request = torch.tensor([0, 1, 2])
+
+        with (
+            mock.patch.object(hybrid, "_WAIT_LOG_THRESHOLD_MS", 50),
+            mock.patch.object(write_timing, "perf_counter", side_effect=range(100)),
+            self.assertLogs(write_timing.logger, level="INFO") as logs,
+        ):
+            self.assertIsNone(controller.write(request))
+        message = logs.records[0].getMessage()
+        detail = json.loads(message.split("detail=", 1)[1].rsplit(", server time:", 1)[0])
+        self.assertFalse(detail["submitted"])
+        self.assertEqual(detail["allocation_failures"][0]["available_slots"], 4)
+        self.assertEqual(detail["allocation_failures"][0]["largest_free_range"], 2)
+
+        with (
+            mock.patch.object(hybrid, "_WAIT_LOG_THRESHOLD_MS", 0),
+            mock.patch.object(write_timing, "perf_counter") as clock,
+            self.assertNoLogs(write_timing.logger, level="INFO"),
+        ):
+            self.assertIsNone(controller.write(request))
+        clock.assert_not_called()
+
     def test_hybrid_capacity_split_uses_unbounded_integer_arithmetic(self):
         from types import SimpleNamespace
         from sglang.srt.mem_cache.hybrid_cache.hybrid_pool_assembler import (
@@ -43,6 +156,49 @@ class VirtualL2Test(unittest.TestCase):
         self.assertEqual(allocator.free([0]), 1)
         with self.assertRaises(RuntimeError):
             allocator.free([0])
+
+    def test_allocator_frees_multiple_ranges_and_reuses_merged_space(self):
+        allocator = VirtualPageAllocator(12)
+        first = allocator.alloc(4)
+        allocator.alloc(4)
+        last = allocator.alloc(4)
+
+        self.assertEqual(allocator.free([10, 6, 3, 9, 4, 5, 2]), 7)
+        self.assertEqual(allocator.available, 7)
+        self.assertEqual(allocator.largest_free_range, 5)
+        self.assertEqual(allocator.generation(1), first.generation)
+        self.assertEqual(allocator.generation(10), 0)
+        self.assertEqual(allocator.generation(11), last.generation)
+
+        reused = allocator.alloc(5)
+        self.assertEqual(reused.slots, (2, 3, 4, 5, 6))
+        self.assertEqual(allocator.generation(2), reused.generation)
+        self.assertEqual(allocator.free(reused.slots[1:4], reused.generation), 3)
+        self.assertEqual(allocator.generation(2), reused.generation)
+        self.assertEqual(allocator.generation(3), 0)
+        self.assertEqual(allocator.generation(6), reused.generation)
+
+    def test_allocator_validates_entire_free_before_changing_state(self):
+        allocator = VirtualPageAllocator(9)
+        first = allocator.alloc(3)
+        second = allocator.alloc(3)
+        self.assertEqual(allocator.free([4]), 1)
+
+        for slots, generation, error, message in (
+            ([0, 1, 1], None, RuntimeError, "duplicate virtual slot"),
+            ([0, 9], None, IndexError, "outside allocator capacity"),
+            ([1, 2, 3, 4, 5], None, RuntimeError, "slot 4 is already free"),
+            ([1, 2, 3], first.generation, RuntimeError, "stale Virtual L2"),
+            (second.slots, None, RuntimeError, "slot range is not fully allocated"),
+        ):
+            with self.subTest(slots=slots, generation=generation):
+                with self.assertRaisesRegex(error, message):
+                    allocator.free(slots, generation)
+                self.assertEqual(allocator.allocated, 5)
+                self.assertEqual(allocator.largest_free_range, 3)
+                self.assertEqual(allocator.generation(1), first.generation)
+                self.assertEqual(allocator.generation(3), second.generation)
+                self.assertEqual(allocator.generation(4), 0)
 
     def test_legacy_chunks_split_large_multi_layer_payload(self):
         from sglang.srt.mem_cache.virtual_l2.staging import StagePool

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import logging
+from time import perf_counter
 
 try:
     import torch
@@ -13,6 +14,7 @@ except ImportError:  # pragma: no cover - lightweight allocator tests
 from .allocator import VirtualPageAllocator
 from .geometry import VirtualPoolGeometry
 from .metrics import VirtualL2Metrics
+from .write_timing import active_write_timing
 
 logger = logging.getLogger(__name__)
 
@@ -66,8 +68,19 @@ class VirtualHostPool:
 
     def alloc(self, req_size: int):
         with self._state_lock:
-            allocation = self._allocator.alloc(int(req_size))
+            req_size = int(req_size)
+            allocation = self._allocator.alloc(req_size)
             if allocation is None:
+                timing = active_write_timing.get()
+                if timing is not None:
+                    timing.allocation_failures.append(
+                        {
+                            "pool": self.geometry.pool_name,
+                            "requested_slots": req_size,
+                            "available_slots": self._allocator.available,
+                            "largest_free_range": self._allocator.largest_free_range,
+                        }
+                    )
                 return None
             if not self.is_noop_virtual_l2:
                 if hasattr(allocation.slots, "start") and hasattr(allocation.slots, "stop"):
@@ -87,6 +100,9 @@ class VirtualHostPool:
             return list(allocation.slots)
 
     def free(self, indices) -> int:
+        timing = active_write_timing.get()
+        if timing is not None:
+            free_start = perf_counter()
         if not self.is_noop_virtual_l2:
             self._drain_dma()
         slots = [int(x) for x in indices.tolist()] if hasattr(indices, "tolist") else list(indices)
@@ -95,11 +111,24 @@ class VirtualHostPool:
                 pending = [slot for slot in slots if self._states.get(slot) in {"PENDING_D2H", "PENDING_H2D"}]
                 if pending:
                     raise RuntimeError(f"cannot free Virtual L2 slots while DMA is pending: {pending[:4]}")
+            if timing is not None:
+                allocated_ranges = self._allocator.allocated_range_count
+                allocator_start = perf_counter()
             count = self._allocator.free(slots)
+            if timing is not None:
+                allocator_ms = (perf_counter() - allocator_start) * 1000
             if not self.is_noop_virtual_l2:
                 for slot in slots:
                     self._states.pop(slot, None)
-            return count
+        if timing is not None:
+            timing.record_free(
+                self.geometry.pool_name,
+                count,
+                allocated_ranges,
+                (perf_counter() - free_start) * 1000,
+                allocator_ms,
+            )
+        return count
 
     def available_size(self) -> int:
         return self._allocator.available

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.managers.cache_controller import CacheOperation as BaseCacheOperation
 from sglang.srt.managers.cache_controller import (
     HiCacheAck,
@@ -35,6 +36,7 @@ from sglang.srt.mem_cache.hicache_storage import (
     PoolTransferResult,
 )
 from sglang.srt.mem_cache.memory_pool_host import PoolEntry
+from sglang.srt.mem_cache.virtual_l2.write_timing import log_slow_write, time_write_phase
 from sglang.srt.utils import get_device_module
 
 if TYPE_CHECKING:
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
+_WAIT_LOG_THRESHOLD_MS = envs.SGLANG_LOG_PREFILL_WAIT_THRESHOLD_MS.get()
 
 
 class CacheOperation(BaseCacheOperation):
@@ -369,7 +372,28 @@ class HybridCacheController(BaseHiCacheController):
         node_id: int = -1,
         extra_pools: Optional[list[PoolTransfer]] = None,
     ) -> Optional[torch.Tensor]:
-        host_indices = self.mem_pool_host.alloc(len(device_indices))
+        anchor = getattr(self.mem_pool_host, "anchor_entry", None)
+        if _WAIT_LOG_THRESHOLD_MS > 0 and getattr(
+            getattr(anchor, "host_pool", None), "is_virtual_l2_pool", False
+        ):
+            with log_slow_write(
+                node_id, len(device_indices), _WAIT_LOG_THRESHOLD_MS
+            ) as timing:
+                host_indices = self._write(device_indices, priority, node_id, extra_pools)
+                timing.submitted = host_indices is not None
+                return host_indices
+        return self._write(device_indices, priority, node_id, extra_pools)
+
+    def _write(
+        self,
+        device_indices: torch.Tensor,
+        priority: Optional[int],
+        node_id: int,
+        extra_pools: Optional[list[PoolTransfer]],
+    ) -> Optional[torch.Tensor]:
+        host_indices = time_write_phase(
+            "kv_host_alloc", self.mem_pool_host.alloc, len(device_indices)
+        )
         if host_indices is None:
             return None
         pool_transfers = self._resolve_pool_transfers_allocation(
@@ -379,7 +403,7 @@ class HybridCacheController(BaseHiCacheController):
             kv_host_indices=host_indices,
         )
         if pool_transfers is None and extra_pools:
-            self.mem_pool_host.free(host_indices)
+            time_write_phase("kv_host_rollback", self.mem_pool_host.free, host_indices)
             return None
 
         self.write_queue.append(
@@ -391,7 +415,7 @@ class HybridCacheController(BaseHiCacheController):
                 pool_transfers=pool_transfers or None,
             )
         )
-        self.start_writing()
+        time_write_phase("start_writing", self.start_writing)
         return host_indices
 
     def start_writing(self) -> None:
@@ -829,10 +853,18 @@ class HybridCacheController(BaseHiCacheController):
                 free_fn = entry.device_free_fn or entry.device_pool.free
                 evict_fn = entry.device_evict_fn
                 size = len(pool.host_indices)
-            indices = alloc_fn(size)
+            indices = time_write_phase(
+                f"{pool.name}_host_alloc" if alloc_host else None, alloc_fn, size
+            )
             if indices is None and evict_fn:
-                evict_fn(size)
-                indices = alloc_fn(size)
+                time_write_phase(
+                    f"{pool.name}_host_evict" if alloc_host else None, evict_fn, size
+                )
+                indices = time_write_phase(
+                    f"{pool.name}_host_alloc_retry" if alloc_host else None,
+                    alloc_fn,
+                    size,
+                )
             if indices is None:
                 # Atomic rollback: free everything we successfully allocated.
                 rollback_allocated()

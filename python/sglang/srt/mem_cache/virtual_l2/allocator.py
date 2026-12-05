@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from bisect import bisect_left, bisect_right, insort
 from collections.abc import Sequence
+from dataclasses import dataclass
+from operator import itemgetter
+
+
+_range_start = itemgetter(0)
 
 
 class SlotRange(Sequence):
@@ -65,7 +70,7 @@ class VirtualPageAllocator:
         # Keep interval metadata rather than one entry per logical slot.  A
         # 1 TiB logical cache may contain billions of slots.
         self._free_ranges = [(0, capacity)]
-        self._allocated_ranges = []  # (start, end, generation)
+        self._allocated_ranges: list[tuple[int, int, int]] = []  # Sorted by start.
         self._next_generation = 0
         self._allocated = 0
 
@@ -76,6 +81,14 @@ class VirtualPageAllocator:
     @property
     def available(self) -> int:
         return self.capacity - self._allocated
+
+    @property
+    def largest_free_range(self) -> int:
+        return max((end - start for start, end in self._free_ranges), default=0)
+
+    @property
+    def allocated_range_count(self) -> int:
+        return len(self._allocated_ranges)
 
     def alloc(self, count: int) -> Allocation | None:
         if count < 0:
@@ -105,7 +118,7 @@ class VirtualPageAllocator:
         self._free_ranges = sorted(new_free)
         self._next_generation += 1
         generation = self._next_generation
-        self._allocated_ranges.append((start, end, generation))
+        insort(self._allocated_ranges, (start, end, generation))
         self._allocated += count
         return Allocation(SlotRange(start, end), generation)
 
@@ -117,81 +130,82 @@ class VirtualPageAllocator:
             raise RuntimeError("duplicate virtual slot in free request")
         if not requested:
             return 0
+
+        ranges = []
+        start = end = requested[0]
         for slot in requested:
-            if slot < 0 or slot >= self.capacity:
+            if not 0 <= slot < self.capacity:
                 raise IndexError(f"slot {slot} is outside allocator capacity")
-        matches = []
-        for slot in requested:
-            match = next((item for item in self._allocated_ranges if item[0] <= slot < item[1]), None)
-            if match is None:
-                raise RuntimeError(f"virtual slot {slot} is already free")
-            if generation is not None and match[2] != generation:
-                raise RuntimeError("stale Virtual L2 allocation generation")
-            matches.append(match)
-        # Remove requested points from allocated intervals, preserving any
-        # still-live portions. Validation above makes this operation atomic.
-        requested_set = set(requested)
-        new_allocated = []
-        for start, end, item_generation in self._allocated_ranges:
-            cuts = [p for p in requested if start <= p < end]
-            cursor = start
-            for point in cuts + [end]:
-                if cursor < point:
-                    new_allocated.append((cursor, point, item_generation))
-                cursor = point + 1
-        self._allocated_ranges = new_allocated
-        self._free_ranges.extend((slot, slot + 1) for slot in requested)
-        self._free_ranges.sort()
-        merged = []
-        for start, end in self._free_ranges:
-            if merged and start <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-            else:
-                merged.append((start, end))
-        self._free_ranges = merged
-        freed = len(requested)
-        self._allocated -= freed
-        return freed
+            if slot != end:
+                ranges.append((start, end))
+                start = slot
+            end = slot + 1
+        ranges.append((start, end))
+        return self._release_ranges(ranges, len(requested), generation)
 
     def _free_range(self, start: int, end: int, generation: int | None) -> int:
         if start < 0 or end > self.capacity or start > end:
             raise IndexError("slot range is outside allocator capacity")
         if start == end:
             return 0
-        covering = next(
-            (item for item in self._allocated_ranges
-             if item[0] <= start and end <= item[1]), None
-        )
-        if covering is None:
+        covering = bisect_right(self._allocated_ranges, start, key=_range_start) - 1
+        if covering < 0 or self._allocated_ranges[covering][1] < end:
             raise RuntimeError("virtual slot range is not fully allocated")
-        if generation is not None and covering[2] != generation:
-            raise RuntimeError("stale Virtual L2 allocation generation")
-        new_allocated = []
-        for item_start, item_end, item_generation in self._allocated_ranges:
-            if item_start == covering[0] and item_end == covering[1]:
-                if item_start < start:
-                    new_allocated.append((item_start, start, item_generation))
-                if end < item_end:
-                    new_allocated.append((end, item_end, item_generation))
-            else:
-                new_allocated.append((item_start, item_end, item_generation))
-        self._allocated_ranges = new_allocated
-        self._free_ranges.append((start, end))
-        self._free_ranges.sort()
+        return self._release_ranges([(start, end)], end - start, generation)
+
+    def _release_ranges(
+        self,
+        ranges: list[tuple[int, int]],
+        freed: int,
+        generation: int | None,
+    ) -> int:
+        allocated = self._allocated_ranges
+        first = max(0, bisect_right(allocated, ranges[0][0], key=_range_start) - 1)
+        last = bisect_left(allocated, ranges[-1][1], lo=first, key=_range_start)
+        replacements = []
+        release_index = 0
+        release_start, release_end = ranges[release_index]
+
+        # Walk both sorted sets together. Keep changes local until all slots
+        # have been validated, including ranges that span multiple allocations.
+        for start, end, current_generation in allocated[first:last]:
+            cursor = start
+            while release_index < len(ranges) and release_start < end:
+                if release_start < cursor:
+                    raise RuntimeError(f"virtual slot {release_start} is already free")
+                if generation is not None and generation != current_generation:
+                    raise RuntimeError("stale Virtual L2 allocation generation")
+                if cursor < release_start:
+                    replacements.append((cursor, release_start, current_generation))
+                cursor = min(end, release_end)
+                if cursor < release_end:
+                    release_start = cursor
+                    break
+                release_index += 1
+                if release_index < len(ranges):
+                    release_start, release_end = ranges[release_index]
+            if cursor < end:
+                replacements.append((cursor, end, current_generation))
+        if release_index < len(ranges):
+            raise RuntimeError(f"virtual slot {release_start} is already free")
+
         merged = []
-        for item_start, item_end in self._free_ranges:
-            if merged and item_start <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], item_end))
+        for start, end in sorted(self._free_ranges + ranges):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
             else:
-                merged.append((item_start, item_end))
+                merged.append((start, end))
+        allocated[first:last] = replacements
         self._free_ranges = merged
-        self._allocated -= end - start
-        return end - start
+        self._allocated -= freed
+        return freed
 
     def generation(self, slot: int) -> int:
         value = int(slot)
-        for start, end, generation in self._allocated_ranges:
-            if start <= value < end:
+        position = bisect_right(self._allocated_ranges, value, key=_range_start) - 1
+        if position >= 0:
+            _, end, generation = self._allocated_ranges[position]
+            if value < end:
                 return generation
         return 0
 
