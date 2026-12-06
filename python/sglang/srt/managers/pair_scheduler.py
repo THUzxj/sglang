@@ -307,14 +307,20 @@ def select_prebuilt_admission_indices(
                 runnable_pair_keys.add(pair_key)
 
     # A compact drain controls what happens after a compact has entered
-    # decode; it deliberately does not bypass this initial pair rendezvous.
+    # decode; it deliberately does not bypass this initial pair rendezvous for
+    # fresh compacts, but a previously-retracted compact returning from CPU
+    # offload has already entered decode and may drain when no main is active.
     for idx, req in enumerate(waiting_reqs):
         if len(selected_indices) >= available_batch_slots:
             break
         if id(req) in selected_ids or not is_context_engineering_compact(req):
             continue
         pair_key = context_engineering_pair_key(req)
-        if pair_key and pair_key in runnable_pair_keys:
+        if (pair_key and pair_key in runnable_pair_keys) or (
+            getattr(req, "retracted_stain", False)
+            and allow_compact_drain(req)
+            and active_main_turns == 0
+        ):
             selected_indices.append(idx)
 
     return selected_indices

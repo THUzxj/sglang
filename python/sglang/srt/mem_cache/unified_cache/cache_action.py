@@ -28,6 +28,7 @@ class ReplaceWriteThroughOnNodeSplit(msgspec.Struct, frozen=True):
     old_node_id: NodeId
     new_node_id: NodeId
     new_child_node_id: NodeId
+    ack_ids: tuple[int, ...] = ()
 
 
 class FreeDeviceKV(msgspec.Struct, frozen=True):

@@ -122,7 +122,17 @@ class UnifiedTreeNode:
         )
         self.id = UnifiedTreeNode.counter
         UnifiedTreeNode.counter += 1
-        self.write_through_pending_id: Optional[int] = None
+        self.write_through_pending_ids: set[int] = set()
+
+    @property
+    def write_through_pending_id(self) -> Optional[int]:
+        return next(iter(self.write_through_pending_ids), None)
+
+    @write_through_pending_id.setter
+    def write_through_pending_id(self, value: Optional[int]) -> None:
+        self.write_through_pending_ids.clear()
+        if value is not None:
+            self.write_through_pending_ids.add(value)
 
     def component(self, component_type: ComponentType) -> ComponentData:
         return self.component_data[component_type]
@@ -1074,14 +1084,15 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
 
         # A split of a backuped node tells the cache to fix its publish list.
         action: Optional[CacheAction | ComponentAction] = None
-        if child.write_through_pending_id is not None:
-            ack_id = child.write_through_pending_id
-            new_node.write_through_pending_id = ack_id
+        if child.write_through_pending_ids:
+            ack_ids = tuple(child.write_through_pending_ids)
+            new_node.write_through_pending_ids.update(ack_ids)
             action = ReplaceWriteThroughOnNodeSplit(
-                ack_id=ack_id,
+                ack_id=ack_ids[0],
                 old_node_id=child.id,
                 new_node_id=new_node.id,
                 new_child_node_id=child.id,
+                ack_ids=ack_ids,
             )
 
         self._for_each_component_lru(
@@ -1857,18 +1868,19 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         self._update_evictable_leaf_sets(node)
         return cache_actions
 
-    def mark_write_through_pending(self, node_id: NodeId) -> None:
+    def mark_write_through_pending(
+        self, node_id: NodeId, ack_id: Optional[int] = None
+    ) -> None:
         """Mark a node as having an in-flight write-through backup."""
         node = self.node_by_id(node_id)
-        node.write_through_pending_id = node_id
+        node.write_through_pending_ids.add(node_id if ack_id is None else ack_id)
 
     def finish_write_through(self, node_ids: list[NodeId], ack_id: int) -> None:
         """Clear the write-through-pending mark (when it matches ack_id) and record the
         host store event for each acked node."""
         for node_id in node_ids:
             node = self.node_by_id(node_id)
-            if node.write_through_pending_id == ack_id:
-                node.write_through_pending_id = None
+            node.write_through_pending_ids.discard(ack_id)
             self._record_store_event(node, medium=StorageMedium.CPU)
 
     def set_component_device_value(

@@ -67,6 +67,7 @@ from sglang.srt.managers.schedule_batch import (
     NextBatchPlan,
     ReqKvInfo,
     ScheduleBatch,
+    release_req,
 )
 from sglang.srt.managers.schedule_policy import match_prefix_for_req
 from sglang.srt.managers.pair_scheduler import (
@@ -112,6 +113,40 @@ if TYPE_CHECKING:
     from sglang.srt.managers.scheduler import Scheduler
 
 CLIP_MAX_NEW_TOKEN = envs.SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION.get()
+
+
+@dataclass
+class _AsyncRetractHostCopy:
+    """Pinned host KV/Mamba copy owned by an asynchronously retracted request."""
+
+    host_kv_indices: torch.Tensor
+    host_mamba_indices: Optional[torch.Tensor]
+    valid_tokens: int
+    aligned_tokens: int
+
+
+@dataclass
+class _PendingRetractD2H:
+    """In-flight or overlap-staged D->H offload for a KV-pressure victim."""
+
+    req: Req
+    staged_at: float
+    waiting_for_result: bool
+    reason: str = "kv_pressure"
+    ack: Optional[Any] = None
+    cancelled: bool = False
+    submitted_at: float = 0.0
+
+
+@dataclass
+class _PendingRetractH2D:
+    """In-flight H->D restore for an asynchronously retracted request."""
+
+    req: Req
+    host_copy: _AsyncRetractHostCopy
+    ack: Any
+    submitted_at: float
+    cancelled: bool = False
 
 
 def _bootstrap_addr(req: Req) -> str:
@@ -358,6 +393,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         # Queue for requests pending pre-allocation
         self.queue: List[DecodeRequest] = []
         self.retracted_queue: List[Req] = []
+        self.pending_retract_d2h: Dict[str, _PendingRetractD2H] = {}
+        self.pending_retract_h2d: Dict[str, _PendingRetractH2D] = {}
         self.pending_compact_resumes: Dict[str, DecodeRequest] = {}
         self.pending_reqs: List[DecodeRequest] = []
         self._ensure_retry_count: Dict[str, int] = {}
@@ -1080,6 +1117,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def release_memory_occupation(self):
         self.queue.clear()
+        for req in self.retracted_queue:
+            host_copy = getattr(req, "kv_cache_cpu", None)
+            if isinstance(host_copy, _AsyncRetractHostCopy):
+                self.free_async_retract_host_copy(host_copy)
+                del req.kv_cache_cpu
         self.retracted_queue.clear()
         if hasattr(self.kv_manager, "deregister_buffer_to_engine"):
             self.kv_manager.deregister_buffer_to_engine()
@@ -1087,6 +1129,309 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
     def resume_memory_occupation(self):
         if hasattr(self.kv_manager, "register_buffer_to_engine"):
             self.kv_manager.register_buffer_to_engine()
+
+    def has_pending_async_retractions(self) -> bool:
+        return bool(
+            getattr(self, "pending_retract_d2h", None)
+            or getattr(self, "pending_retract_h2d", None)
+        )
+
+    def free_async_retract_host_copy(self, host_copy: Any) -> None:
+        if not isinstance(host_copy, _AsyncRetractHostCopy):
+            return
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        if cc is not None and hasattr(cc, "free_retract_host_copy"):
+            cc.free_retract_host_copy(
+                host_copy.host_kv_indices, host_copy.host_mamba_indices
+            )
+
+    def _build_page_aligned_retract_indices(
+        self, req: Req, valid_tokens: int
+    ) -> torch.Tensor:
+        req_to_token = self.req_to_token_pool.req_to_token
+        if valid_tokens <= 0:
+            return torch.empty((0,), dtype=torch.int64, device=req_to_token.device)
+        raw_indices = req_to_token[req.req_pool_idx, :valid_tokens]
+        page_size = self.token_to_kv_pool_allocator.page_size
+        rem = valid_tokens % page_size
+        if rem == 0 or page_size <= 1:
+            return raw_indices.to(dtype=torch.int64, copy=True)
+        full_prefix_len = valid_tokens - rem
+        tail_start = (raw_indices[full_prefix_len] // page_size) * page_size
+        tail_page = tail_start + torch.arange(
+            page_size, dtype=torch.int64, device=raw_indices.device
+        )
+        return torch.cat([raw_indices[:full_prefix_len].to(dtype=torch.int64), tail_page])
+
+    def _submit_single_retract_d2h(self, rec: _PendingRetractD2H) -> bool:
+        req = rec.req
+        valid_tokens = max(0, req.seqlen - 1)
+        committed = req.effective_kv_committed_len()
+        if committed > 0:
+            valid_tokens = min(valid_tokens, committed)
+        aligned_device_indices = self._build_page_aligned_retract_indices(
+            req, valid_tokens
+        )
+        cc = self.tree_cache.cache_controller
+        mamba_idx = getattr(req, "mamba_pool_idx", None)
+        ack = cc.submit_retract_d2h(
+            aligned_device_indices,
+            valid_tokens=valid_tokens,
+            mamba_device_index=mamba_idx,
+            evict_host_kv=self.tree_cache.evict_host,
+        )
+        if ack is None:
+            return False
+        rec.ack = ack
+        rec.submitted_at = time.perf_counter()
+        wait_ms = (rec.submitted_at - rec.staged_at) * 1000
+        logger.info(
+            "Async retract D2H submitted rid=%s reason=%s valid_tokens=%d "
+            "aligned_tokens=%d mamba=%s wait_ms=%.3f",
+            req.rid,
+            rec.reason,
+            valid_tokens,
+            len(aligned_device_indices),
+            mamba_idx is not None,
+            wait_ms,
+        )
+        return True
+
+    def stage_async_retract_d2h(
+        self,
+        reqs: List[Req],
+        *,
+        wait_for_result: bool,
+        reason: str = "kv_pressure",
+    ) -> List[Req]:
+        """Stage victims for async D2H offload; returns any reqs whose host alloc failed."""
+        if not hasattr(self, "pending_retract_d2h"):
+            self.pending_retract_d2h = {}
+        failed: List[Req] = []
+        now = time.perf_counter()
+        for req in reqs:
+            if req.rid in self.pending_retract_d2h:
+                continue
+            rec = _PendingRetractD2H(
+                req=req,
+                staged_at=now,
+                waiting_for_result=wait_for_result,
+                reason=reason,
+            )
+            self.pending_retract_d2h[req.rid] = rec
+            if not wait_for_result:
+                if not self._submit_single_retract_d2h(rec):
+                    self.pending_retract_d2h.pop(req.rid, None)
+                    failed.append(req)
+        return failed
+
+    def submit_staged_retract_d2h(
+        self, completed_batch: Optional[ScheduleBatch] = None
+    ) -> None:
+        """Submit D2H for victims whose final overlap forward result just committed."""
+        pending_d2h = getattr(self, "pending_retract_d2h", None)
+        if not pending_d2h:
+            return
+        completed_ids = (
+            {id(r) for r in completed_batch.reqs}
+            if completed_batch is not None
+            else None
+        )
+        for rid, rec in list(pending_d2h.items()):
+            if not rec.waiting_for_result:
+                continue
+            if completed_ids is not None and id(rec.req) not in completed_ids:
+                continue
+            rec.waiting_for_result = False
+            req = rec.req
+            if req.finished() or req.req_pool_idx is None:
+                pending_d2h.pop(rid, None)
+                continue
+            if rec.cancelled:
+                release_kv_cache(req, self.tree_cache, is_insert=False)
+                pending_d2h.pop(rid, None)
+                continue
+            if not self._submit_single_retract_d2h(rec):
+                # Fallback to synchronous release if pinned host pool is full.
+                pending_d2h.pop(rid, None)
+                logger.warning(
+                    "Async retract D2H host allocation failed; falling back to "
+                    "sync offload rid=%s",
+                    rid,
+                )
+                req.reprocess_reason = rec.reason
+                release_req(
+                    req=req,
+                    remaing_req_count=len(self.scheduler.running_batch.reqs),
+                    server_args=self.scheduler.server_args,
+                    req_to_token_pool=self.req_to_token_pool,
+                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                    tree_cache=self.tree_cache,
+                    hisparse_coordinator=getattr(
+                        self.scheduler, "hisparse_coordinator", None
+                    ),
+                )
+                self.retracted_queue.append(req)
+
+    def advance_async_retractions(
+        self,
+        *,
+        d2h_ready_count: Optional[int] = None,
+        h2d_ready_count: Optional[int] = None,
+    ) -> List[Req]:
+        """Advance completed async retraction D2H and H2D operations."""
+        pending_d2h = getattr(self, "pending_retract_d2h", None)
+        pending_h2d = getattr(self, "pending_retract_h2d", None)
+        if d2h_ready_count is None or h2d_ready_count is None:
+            pop_fn = getattr(self.tree_cache, "pop_synced_retract_ready_counts", None)
+            if pop_fn is not None:
+                synced_d2h, synced_h2d = pop_fn()
+                if d2h_ready_count is None:
+                    d2h_ready_count = synced_d2h
+                if h2d_ready_count is None:
+                    h2d_ready_count = synced_h2d
+            else:
+                d2h_ready_count = 0 if d2h_ready_count is None else d2h_ready_count
+                h2d_ready_count = 0 if h2d_ready_count is None else h2d_ready_count
+
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        if cc is None:
+            return []
+
+        if d2h_ready_count > 0:
+            d2h_by_ack = {
+                rec.ack.ack_id: (rid, rec)
+                for rid, rec in (pending_d2h or {}).items()
+                if rec.ack is not None
+            }
+            for _ in range(d2h_ready_count):
+                if not cc.ack_retract_d2h_queue:
+                    break
+                ack = cc.ack_retract_d2h_queue.pop(0)
+                ack.finish_event.synchronize()
+                matched = d2h_by_ack.pop(ack.ack_id, None)
+                if matched is None:
+                    cc.free_retract_host_copy(
+                        ack.host_kv_indices, ack.host_mamba_indices
+                    )
+                    continue
+                rid, rec = matched
+                pending_d2h.pop(rid, None)
+                req = rec.req
+                if rec.cancelled:
+                    cc.free_retract_host_copy(
+                        ack.host_kv_indices, ack.host_mamba_indices
+                    )
+                    if req.req_pool_idx is not None:
+                        release_kv_cache(req, self.tree_cache, is_insert=False)
+                    continue
+                avail_before = self.token_to_kv_pool_allocator.available_size()
+                req.kv_cache_cpu = _AsyncRetractHostCopy(
+                    host_kv_indices=ack.host_kv_indices,
+                    host_mamba_indices=ack.host_mamba_indices,
+                    valid_tokens=ack.valid_tokens,
+                    aligned_tokens=ack.aligned_tokens,
+                )
+                release_kv_cache(req, self.tree_cache, is_insert=False)
+                req.reset_for_retract()
+                req.reprocess_reason = rec.reason
+                self.retracted_queue.append(req)
+                freed_tokens = (
+                    self.token_to_kv_pool_allocator.available_size() - avail_before
+                )
+                wall_ms = (time.perf_counter() - rec.submitted_at) * 1000
+                dma_ms = (
+                    ack.start_event.elapsed_time(ack.finish_event)
+                    if ack.timing_enabled
+                    else -1.0
+                )
+                logger.info(
+                    "Async retract D2H completed rid=%s valid_tokens=%d "
+                    "aligned_tokens=%d gpu_freed_tokens=%d dma_ms=%.3f wall_ms=%.3f",
+                    req.rid,
+                    ack.valid_tokens,
+                    ack.aligned_tokens,
+                    freed_tokens,
+                    dma_ms,
+                    wall_ms,
+                )
+
+        resumed_reqs: List[Req] = []
+        if h2d_ready_count > 0:
+            h2d_by_ack = {
+                rec.ack.ack_id: (rid, rec)
+                for rid, rec in (pending_h2d or {}).items()
+                if rec.ack is not None
+            }
+            for _ in range(h2d_ready_count):
+                if not cc.ack_retract_h2d_queue:
+                    break
+                ack = cc.ack_retract_h2d_queue.pop(0)
+                ack.finish_event.synchronize()
+                matched = h2d_by_ack.pop(ack.ack_id, None)
+                if matched is None:
+                    cc.free_retract_host_copy(
+                        ack.host_kv_indices, ack.host_mamba_indices
+                    )
+                    continue
+                rid, rec = matched
+                pending_h2d.pop(rid, None)
+                cc.free_retract_host_copy(
+                    rec.host_copy.host_kv_indices, rec.host_copy.host_mamba_indices
+                )
+                req = rec.req
+                if rec.cancelled:
+                    if req.req_pool_idx is not None:
+                        release_kv_cache(req, self.tree_cache, is_insert=False)
+                    continue
+                req.is_retracted = False
+                req.prefix_indices = self.req_to_token_pool.req_to_token[
+                    req.req_pool_idx, : req.kv_committed_len
+                ]
+                req.cache_protected_len = 0
+                req.last_node = None
+                req.radix_lock_node = None
+                req.radix_lock_prefix_len = None
+                resumed_reqs.append(req)
+                wall_ms = (time.perf_counter() - rec.submitted_at) * 1000
+                dma_ms = (
+                    ack.start_event.elapsed_time(ack.finish_event)
+                    if ack.timing_enabled
+                    else -1.0
+                )
+                logger.info(
+                    "Async retract H2D completed rid=%s valid_tokens=%d "
+                    "aligned_tokens=%d dma_ms=%.3f wall_ms=%.3f",
+                    req.rid,
+                    ack.valid_tokens,
+                    ack.aligned_tokens,
+                    dma_ms,
+                    wall_ms,
+                )
+
+        return resumed_reqs
+
+    def drain_async_retractions(self) -> List[Req]:
+        """Synchronously drain all pending async retraction transfers (management ops)."""
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        if cc is not None:
+            if getattr(cc, "ack_retract_d2h_queue", None):
+                cc.write_stream.synchronize()
+            if getattr(cc, "ack_retract_h2d_queue", None):
+                cc.load_stream.synchronize()
+            d2h_n = len(getattr(cc, "ack_retract_d2h_queue", ()))
+            h2d_n = len(getattr(cc, "ack_retract_h2d_queue", ()))
+            resumed = self.advance_async_retractions(
+                d2h_ready_count=d2h_n, h2d_ready_count=h2d_n
+            )
+        else:
+            resumed = []
+        # Any staged D2H still waiting on overlap result has no DMA in flight.
+        for rid, rec in list(getattr(self, "pending_retract_d2h", {}).items()):
+            self.pending_retract_d2h.pop(rid, None)
+            if not rec.cancelled and rec.req.req_pool_idx is not None:
+                resumed.append(rec.req)
+        return resumed
 
     def resume_retracted_reqs(
         self,
@@ -1108,7 +1453,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 count_retracted=False
             )
 
-        for i, req in enumerate(self.retracted_queue):
+        ordered_retracted = [
+            (i, req)
+            for i, req in enumerate(self.retracted_queue)
+            if not req.is_context_engineering_compact()
+        ] + [
+            (i, req)
+            for i, req in enumerate(self.retracted_queue)
+            if req.is_context_engineering_compact()
+        ]
+        for i, req in ordered_retracted:
             if rids_to_check is not None and req.rid not in rids_to_check:
                 continue
             if can_resume is not None and not can_resume(req):
@@ -1132,13 +1486,42 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 req.kv_committed_len = 0
                 break
 
-            resumed_reqs.append(req)
             indices_to_remove.add(i)
-            req.is_retracted = False
             full_allocatable_tokens -= full_required
             if uses_swa_tail_prealloc:
                 swa_allocatable_tokens -= swa_required
 
+            host_copy = getattr(req, "kv_cache_cpu", None)
+            if isinstance(host_copy, _AsyncRetractHostCopy):
+                del req.kv_cache_cpu
+                aligned_dst = self._build_page_aligned_retract_indices(
+                    req, req.kv_committed_len
+                )
+                ack = self.tree_cache.cache_controller.submit_retract_h2d(
+                    host_copy.host_kv_indices,
+                    aligned_dst,
+                    valid_tokens=req.kv_committed_len,
+                    host_mamba_indices=host_copy.host_mamba_indices,
+                    mamba_device_index=getattr(req, "mamba_pool_idx", None),
+                )
+                if not hasattr(self, "pending_retract_h2d"):
+                    self.pending_retract_h2d = {}
+                self.pending_retract_h2d[req.rid] = _PendingRetractH2D(
+                    req=req,
+                    host_copy=host_copy,
+                    ack=ack,
+                    submitted_at=time.perf_counter(),
+                )
+                logger.info(
+                    "Async retract H2D submitted rid=%s valid_tokens=%d aligned_tokens=%d",
+                    req.rid,
+                    req.kv_committed_len,
+                    len(aligned_dst),
+                )
+                continue
+
+            resumed_reqs.append(req)
+            req.is_retracted = False
             # load from cpu, release the cpu copy
             req.load_kv_cache(self.req_to_token_pool, self.token_to_kv_pool_allocator)
             req.prefix_indices = self.req_to_token_pool.req_to_token[
@@ -1789,6 +2172,8 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             len(self.scheduler.running_batch.reqs)
             + len(self.transfer_queue.queue)
             + len(self.pending_compact_resumes)
+            + len(getattr(self, "pending_retract_d2h", ()))
+            + len(getattr(self, "pending_retract_h2d", ()))
             + len(self.scheduler.waiting_queue)
             + extra_reserved_reqs
         )
@@ -1872,7 +2257,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             )
 
         if count_retracted:
+            pair_can_resume = (
+                self.scheduler._can_resume_context_engineering_retracted_req
+                if getattr(self.scheduler, "_pair_scheduler_active", lambda: False)()
+                else None
+            )
             for req in self.retracted_queue:
+                if pair_can_resume is not None and not pair_can_resume(req):
+                    continue
                 full_required, _ = self._prealloc_required_tokens(req)
                 allocatable_tokens -= full_required
 
@@ -2687,6 +3079,11 @@ class SchedulerDisaggregationDecodeMixin:
                 self._finalize_pending_compact_pauses,
                 tmp_batch,
             )
+            timed_call(
+                "_finalize_pending_async_retractions",
+                self._finalize_pending_async_retractions,
+                tmp_batch,
+            )
 
         while True:
             # Receive requests
@@ -2809,12 +3206,16 @@ class SchedulerDisaggregationDecodeMixin:
         if running_batch.is_empty():
             ret = None
         else:
+            self._decode_paused_for_async_retract = False
             running_batch = self.update_running_batch(
                 running_batch, decode_timing=timing
             )
             if timing is not None:
                 stage_start_ns = timing.record("update_running_batch", stage_start_ns)
-            ret = running_batch if not running_batch.is_empty() else None
+            if getattr(self, "_decode_paused_for_async_retract", False):
+                ret = None
+            else:
+                ret = running_batch if not running_batch.is_empty() else None
 
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if timing is not None:
@@ -2939,6 +3340,12 @@ class SchedulerDisaggregationDecodeMixin:
     def process_decode_queue(self: Scheduler):
         if self.enable_decode_hicache:
             self.tree_cache.check_hicache_events()
+        self._advance_pending_compact_pause_backups()
+
+        prealloc = self.disagg_decode_prealloc_queue
+        resumed_h2d_reqs = prealloc.advance_async_retractions()
+        if resumed_h2d_reqs:
+            self.waiting_queue.extend(resumed_h2d_reqs)
 
         if get_disagg().disaggregation_decode_enable_offload_kvcache:
             self.decode_offload_manager.check_offload_progress()
@@ -2949,19 +3356,37 @@ class SchedulerDisaggregationDecodeMixin:
             if self._pair_scheduler_active()
             else None
         )
-        resumed_reqs = self.disagg_decode_prealloc_queue.resume_retracted_reqs(
-            can_resume=can_resume
-        )
-        self.waiting_queue.extend(resumed_reqs)
+        # Skip starting new H2D restores while D2H is still freeing GPU pages
+        # under pressure, so freed pages serve the running batch first.
+        if not getattr(prealloc, "pending_retract_d2h", None):
+            resumed_reqs = prealloc.resume_retracted_reqs(can_resume=can_resume)
+            self.waiting_queue.extend(resumed_reqs)
         if not hasattr(self, "polling_count"):
             self.polling_count = 0
             self.polling_interval = get_disagg().disaggregation_decode_polling_interval
 
         self.polling_count = (self.polling_count + 1) % self.polling_interval
 
-        prealloc = self.disagg_decode_prealloc_queue
         poll_due = self.polling_count % self.polling_interval == 0
-        if poll_due and not prealloc.retracted_queue:
+        has_runnable_retracted = any(
+            can_resume is None or can_resume(req) for req in prealloc.retracted_queue
+        )
+        # Liveness guard: if running_batch is empty and resume_retracted_reqs()
+        # could not fit a private-KV retracted request alongside waiting_queue
+        # compacts, allow pop_preallocated() so a paired main turn can enter and
+        # drain the waiting compacts instead of deadlocking.
+        running_batch = getattr(self, "running_batch", None)
+        idle_blocked_on_unfitting_retract = (
+            (running_batch is None or running_batch.is_empty())
+            and not prealloc.has_pending_async_retractions()
+            and bool(prealloc.retracted_queue)
+            and bool(self.waiting_queue)
+        )
+        has_retract_pressure = bool(
+            (has_runnable_retracted and not idle_blocked_on_unfitting_retract)
+            or prealloc.has_pending_async_retractions()
+        )
+        if poll_due and not has_retract_pressure:
             req_conns, _ = prealloc.pop_preallocated()
             self.disagg_decode_transfer_queue.extend(req_conns)
 

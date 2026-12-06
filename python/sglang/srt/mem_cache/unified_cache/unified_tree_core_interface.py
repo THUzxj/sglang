@@ -444,7 +444,9 @@ class UnifiedTreeCoreInterface(KVCacheEventMixin, ABC):
         ...
 
     @abstractmethod
-    def mark_write_through_pending(self, node_id: NodeId) -> None:
+    def mark_write_through_pending(
+        self, node_id: NodeId, ack_id: Optional[int] = None
+    ) -> None:
         """Mark a node as having an in-flight write-through backup."""
         ...
 

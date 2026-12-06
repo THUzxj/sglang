@@ -5,6 +5,7 @@ import logging
 import os
 import threading
 import time
+from dataclasses import dataclass
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Any, Callable, List, Optional
 
@@ -45,6 +46,22 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 device_module = get_device_module()
 _WAIT_LOG_THRESHOLD_MS = envs.SGLANG_LOG_PREFILL_WAIT_THRESHOLD_MS.get()
+
+
+@dataclass
+class RetractTransferAck:
+    """Completion handle for an asynchronous private retraction D2H or H2D copy."""
+
+    ack_id: int
+    direction: str
+    start_event: Any
+    finish_event: Any
+    host_kv_indices: torch.Tensor
+    host_mamba_indices: Optional[torch.Tensor]
+    valid_tokens: int
+    aligned_tokens: int
+    submitted_at: float
+    timing_enabled: bool = False
 
 
 class CacheOperation(BaseCacheOperation):
@@ -182,6 +199,9 @@ class HybridCacheController(BaseHiCacheController):
     ):
         startup_storage_backend = storage_backend
         self.extra_host_mem_release_queues: dict[PoolName, Queue[torch.Tensor]] = {}
+        self.ack_retract_d2h_queue: list[RetractTransferAck] = []
+        self.ack_retract_h2d_queue: list[RetractTransferAck] = []
+        self._next_retract_ack_id: int = 1
         super().__init__(
             token_to_kv_pool_allocator=token_to_kv_pool_allocator,
             mem_pool_host=mem_pool_host,
@@ -359,6 +379,9 @@ class HybridCacheController(BaseHiCacheController):
 
     def reset(self):
         super().reset()
+        self.ack_retract_d2h_queue.clear()
+        self.ack_retract_h2d_queue.clear()
+        self._next_retract_ack_id = 1
         if self.enable_storage:
             self.host_mem_release_queue.queue.clear()
             for release_queue in self.extra_host_mem_release_queues.values():
@@ -573,6 +596,204 @@ class HybridCacheController(BaseHiCacheController):
             )
         )
         return producer_id
+
+    def _alloc_retract_ack_id(self) -> int:
+        ack_id = getattr(self, "_next_retract_ack_id", 1)
+        self._next_retract_ack_id = ack_id + 1
+        return ack_id
+
+    def submit_retract_d2h(
+        self,
+        device_indices: torch.Tensor,
+        *,
+        valid_tokens: int,
+        mamba_device_index: Optional[torch.Tensor] = None,
+        evict_host_kv: Optional[Callable[[int], int]] = None,
+    ) -> Optional[RetractTransferAck]:
+        """Submit an async page-aligned D->H private retraction copy into pinned host pool."""
+        aligned_tokens = len(device_indices)
+        if aligned_tokens == 0:
+            host_indices = torch.empty((0,), dtype=torch.int64)
+        else:
+            host_indices = self.mem_pool_host.alloc(aligned_tokens)
+            if host_indices is None and evict_host_kv is not None:
+                shortfall = max(
+                    0, aligned_tokens - self.mem_pool_host.available_size()
+                )
+                if shortfall > 0:
+                    evict_host_kv(shortfall)
+                host_indices = self.mem_pool_host.alloc(aligned_tokens)
+            if host_indices is None:
+                return None
+
+        extra_pools: Optional[list[PoolTransfer]] = None
+        host_mamba_indices: Optional[torch.Tensor] = None
+        entry_map = getattr(self.mem_pool_host, "entry_map", None) or {}
+        if mamba_device_index is not None and PoolName.MAMBA in entry_map:
+            extra_pools = [
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    device_indices=mamba_device_index.reshape(1),
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ]
+            resolved_alloc = self._resolve_pool_transfers_allocation(
+                extra_pools,
+                alloc_host=True,
+                kv_device_indices=device_indices,
+                kv_host_indices=host_indices,
+            )
+            if resolved_alloc is None:
+                if aligned_tokens > 0:
+                    self.mem_pool_host.free(host_indices)
+                return None
+            host_mamba_indices = resolved_alloc[0].host_indices
+
+        ack_id = self._alloc_retract_ack_id()
+        op = CacheOperation(
+            host_indices,
+            device_indices,
+            ack_id,
+            None,
+            pool_transfers=extra_pools,
+        )
+        if (
+            self.io_backend == "kernel"
+            and self.mem_pool_host.layout == "page_first"
+            and (
+                getattr(self.mem_pool_host, "can_use_write_back_jit", False)
+                or getattr(
+                    self.mem_pool_host, "supports_per_pool_backup_indices", False
+                )
+            )
+        ):
+            h_idx = op.host_indices
+            d_idx = op.device_indices
+            resolved_pool_transfers = op.pool_transfers
+        else:
+            h_idx, d_idx, resolved_pool_transfers = self.move_hybrid_indices(op)
+
+        start_event, finish_event, timing_enabled = make_timing_event_pair()
+        dep_event = device_module.Event()
+        dep_event.record()
+        with device_module.stream(self.write_stream):
+            dep_event.wait(self.write_stream)
+            start_event.record()
+            self.mem_pool_host.backup_from_device_all_layer(
+                self.mem_pool_device,
+                h_idx,
+                d_idx,
+                self.io_backend,
+                pool_transfers=resolved_pool_transfers,
+            )
+            finish_event.record()
+            self._record_transfer_indices_on_stream(
+                self.write_stream,
+                h_idx,
+                d_idx,
+                resolved_pool_transfers,
+            )
+        ack = RetractTransferAck(
+            ack_id=ack_id,
+            direction="d2h",
+            start_event=start_event,
+            finish_event=finish_event,
+            host_kv_indices=host_indices,
+            host_mamba_indices=host_mamba_indices,
+            valid_tokens=valid_tokens,
+            aligned_tokens=aligned_tokens,
+            submitted_at=time.perf_counter(),
+            timing_enabled=timing_enabled,
+        )
+        self.ack_retract_d2h_queue.append(ack)
+        return ack
+
+    def submit_retract_h2d(
+        self,
+        host_kv_indices: torch.Tensor,
+        device_indices: torch.Tensor,
+        *,
+        valid_tokens: int,
+        host_mamba_indices: Optional[torch.Tensor] = None,
+        mamba_device_index: Optional[torch.Tensor] = None,
+    ) -> RetractTransferAck:
+        """Submit an async page-aligned H->D private retraction restore on load_stream."""
+        extra_pools: Optional[list[PoolTransfer]] = None
+        entry_map = getattr(self.mem_pool_host, "entry_map", None) or {}
+        if (
+            host_mamba_indices is not None
+            and mamba_device_index is not None
+            and PoolName.MAMBA in entry_map
+        ):
+            extra_pools = [
+                PoolTransfer(
+                    name=PoolName.MAMBA,
+                    host_indices=host_mamba_indices,
+                    device_indices=mamba_device_index.reshape(1),
+                    hit_policy=PoolHitPolicy.TRAILING_PAGES,
+                )
+            ]
+
+        ack_id = self._alloc_retract_ack_id()
+        op = CacheOperation(
+            host_kv_indices,
+            device_indices,
+            ack_id,
+            None,
+            pool_transfers=extra_pools,
+        )
+        h_idx, d_idx, resolved_pool_transfers = self.move_hybrid_indices(op)
+
+        start_event, finish_event, timing_enabled = make_timing_event_pair()
+        dep_event = device_module.Event()
+        dep_event.record()
+        with device_module.stream(self.load_stream):
+            dep_event.wait(self.load_stream)
+            start_event.record()
+            for i in range(self.layer_num):
+                self.mem_pool_host.load_to_device_per_layer(
+                    self.mem_pool_device,
+                    h_idx,
+                    d_idx,
+                    i,
+                    self.io_backend,
+                    pool_transfers=resolved_pool_transfers,
+                )
+            finish_event.record()
+            self._record_transfer_indices_on_stream(
+                self.load_stream,
+                h_idx,
+                d_idx,
+                resolved_pool_transfers,
+            )
+        ack = RetractTransferAck(
+            ack_id=ack_id,
+            direction="h2d",
+            start_event=start_event,
+            finish_event=finish_event,
+            host_kv_indices=host_kv_indices,
+            host_mamba_indices=host_mamba_indices,
+            valid_tokens=valid_tokens,
+            aligned_tokens=len(device_indices),
+            submitted_at=time.perf_counter(),
+            timing_enabled=timing_enabled,
+        )
+        self.ack_retract_h2d_queue.append(ack)
+        return ack
+
+    def free_retract_host_copy(
+        self,
+        host_kv_indices: Optional[torch.Tensor],
+        host_mamba_indices: Optional[torch.Tensor] = None,
+    ) -> None:
+        """Release pinned host KV and Mamba slots owned by a retracted request."""
+        if host_kv_indices is not None and host_kv_indices.numel() > 0:
+            self.mem_pool_host.free(host_kv_indices)
+        if host_mamba_indices is not None and host_mamba_indices.numel() > 0:
+            entry_map = getattr(self.mem_pool_host, "entry_map", None) or {}
+            mamba_entry = entry_map.get(PoolName.MAMBA)
+            if mamba_entry is not None:
+                mamba_entry.host_pool.free(host_mamba_indices)
 
     def _record_transfer_indices_on_stream(
         self,

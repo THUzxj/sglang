@@ -26,6 +26,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from http import HTTPStatus
+from types import SimpleNamespace
 from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 
 from sglang.srt.runtime_context import (
@@ -1140,6 +1141,10 @@ class Scheduler(
         # flight. The request is removed from the next forward immediately, but
         # retains its GPU KV ownership until that result has been committed.
         self.pending_compact_pause_queue: List[Req] = []
+        # Radix pauses whose HiCache D->H host backup is still in flight on
+        # write_stream. Kept out of paused_compact_queue until write ACKs
+        # complete and permanent host locks are established.
+        self.pending_compact_pause_backups: dict[str, SimpleNamespace] = {}
         # The running decoding batch for continuous batching
         self.running_batch: ScheduleBatch = ScheduleBatch(reqs=[], batch_is_full=False)
         # The current forward batch
@@ -3719,6 +3724,9 @@ class Scheduler(
             finally:
                 req.is_context_engineering_cache_parking = False
             node_id = req.last_node
+            temp_lock_info = getattr(req, "_cache_pause_temp_device_lock", None)
+            if temp_lock_info is not None:
+                req._cache_pause_temp_device_lock = None
             logger.debug(
                 "Compact cache pause release complete: rid=%s committed=%d "
                 "node=%s full_host_available=%d mamba_host_available=%d",
@@ -3728,6 +3736,91 @@ class Scheduler(
                 host_pool.available_size(),
                 mamba_host.available_size(),
             )
+            supports_async_pause = (
+                os.environ.get("SGLANG_ENABLE_ASYNC_COMPACT_PAUSE", "1")
+                not in ("0", "false", "False")
+                and callable(
+                    getattr(type(self.tree_cache), "prepare_cache_paused_node", None)
+                )
+            )
+            if supports_async_pause:
+                temp_device_lock = (
+                    temp_lock_info[1]
+                    if temp_lock_info is not None and temp_lock_info[0] == node_id
+                    else None
+                )
+                backup = self.tree_cache.prepare_cache_paused_node(
+                    node_id, temp_device_lock=temp_device_lock
+                )
+                if backup is None:
+                    logger.error(
+                        "Compact cache pause protection failed: rid=%s committed=%d "
+                        "node=%s full_host_available=%d mamba_host_available=%d",
+                        req.rid,
+                        committed_len,
+                        node_id,
+                        host_pool.available_size(),
+                        mamba_host.available_size(),
+                    )
+                    raise RuntimeError(
+                        "Failed to establish the protected host backup required for "
+                        f"radix_evictable local resume: rid={req.rid} "
+                        f"committed_len={committed_len} node={node_id}"
+                    )
+                prepare_ms = (time.perf_counter() - park_start) * 1000
+                self.metrics_reporter.record_context_engineering_timing(
+                    "radix_pause_prepare",
+                    prepare_ms,
+                    req=req,
+                    detail=f"committed_len={committed_len} pending_acks={len(backup.pending_ack_ids)}",
+                )
+                req.detach_gpu_state_for_cache_pause(committed_len)
+                req.context_engineering_pause_pending_token_id = pending_token_id
+                req.context_engineering_pause_node = node_id
+                if backup.host_locks is not None:
+                    req.context_engineering_pause_host_lock = backup.host_locks
+                    req.is_context_engineering_paused = True
+                    req.is_context_engineering_cache_paused = True
+                    req.is_context_engineering_pause_backup_pending = False
+                    self.metrics_reporter.record_context_engineering_timing(
+                        "radix_pause_local",
+                        prepare_ms,
+                        req=req,
+                        detail=f"committed_len={committed_len}",
+                    )
+                    logger.info(
+                        "Compact local cache pause rid=%s committed=%d node=%s allow_drain=%s",
+                        req.rid,
+                        committed_len,
+                        node_id,
+                        req.allow_compact_drain,
+                    )
+                    return True
+                req.context_engineering_pause_host_lock = None
+                req.is_context_engineering_paused = False
+                req.is_context_engineering_cache_paused = True
+                req.is_context_engineering_pause_backup_pending = True
+                if not hasattr(self, "pending_compact_pause_backups"):
+                    self.pending_compact_pause_backups = {}
+                self.pending_compact_pause_backups[req.rid] = SimpleNamespace(
+                    req=req,
+                    backup=backup,
+                    committed_len=committed_len,
+                    started_at=park_start,
+                    cancelled=False,
+                )
+                logger.info(
+                    "Compact cache pause backup submitted rid=%s committed=%d "
+                    "node=%s pending_acks=%s prepare_ms=%.3f allow_drain=%s",
+                    req.rid,
+                    committed_len,
+                    node_id,
+                    sorted(backup.pending_ack_ids),
+                    prepare_ms,
+                    req.allow_compact_drain,
+                )
+                return True
+
             host_lock = self.tree_cache.protect_cache_paused_node(node_id)
             if host_lock is None:
                 # release_kv_cache has already transferred ownership to radix.
@@ -3814,6 +3907,11 @@ class Scheduler(
                 continue
 
             parked = self._park_compact_in_radix_cache(req)
+            pending_backups = getattr(self, "pending_compact_pause_backups", {})
+            if parked and getattr(req, "rid", None) in pending_backups:
+                # Async host backup is in flight; keep out of paused_compact_queue
+                # until _advance_pending_compact_pause_backups() sees write ACKs.
+                continue
             if not parked:
                 # A local Mamba checkpoint can miss a page boundary or host
                 # capacity. Keep ownership on GPU and retry normal admission
@@ -3827,6 +3925,71 @@ class Scheduler(
 
         self.pending_compact_pause_queue = remaining
         self.metrics_reporter.num_paused_reqs += paused_count
+
+    def _advance_pending_compact_pause_backups(self) -> None:
+        """Complete or clean up async compact pause backups whose write ACKs arrived."""
+        pending_backups = getattr(self, "pending_compact_pause_backups", None)
+        if not pending_backups:
+            return
+        paused_ids = {id(req) for req in self.paused_compact_queue}
+        completed_rids = []
+        for rid, rec in list(pending_backups.items()):
+            req = rec.req
+            if rec.cancelled:
+                if self.tree_cache.try_cancel_cache_paused_node(rec.backup):
+                    req.is_context_engineering_paused = False
+                    req.is_context_engineering_cache_paused = False
+                    req.is_context_engineering_pause_backup_pending = False
+                    req.context_engineering_pause_node = None
+                    req.context_engineering_pause_host_lock = None
+                    req.context_engineering_pause_pending_token_id = None
+                    req.context_engineering_pause_committed_len = 0
+                    completed_rids.append(rid)
+                continue
+            if not self.tree_cache.try_complete_cache_paused_node(rec.backup):
+                if not rec.backup.pending_ack_ids and rec.backup.host_locks is None:
+                    raise RuntimeError(
+                        "Failed to establish the protected host backup after async "
+                        f"write ACK: rid={req.rid} committed_len={rec.committed_len} "
+                        f"node={rec.backup.node_id}"
+                    )
+                continue
+            now = time.perf_counter()
+            backup_ms = (now - rec.backup.submitted_at) * 1000
+            total_ms = (now - rec.started_at) * 1000
+            req.context_engineering_pause_host_lock = rec.backup.host_locks
+            req.is_context_engineering_paused = True
+            req.is_context_engineering_cache_paused = True
+            req.is_context_engineering_pause_backup_pending = False
+            if id(req) not in paused_ids:
+                self.paused_compact_queue.append(req)
+                paused_ids.add(id(req))
+                self.metrics_reporter.num_paused_reqs += 1
+            self.metrics_reporter.record_context_engineering_timing(
+                "radix_pause_backup_complete",
+                backup_ms,
+                req=req,
+                detail=f"committed_len={rec.committed_len}",
+            )
+            self.metrics_reporter.record_context_engineering_timing(
+                "radix_pause_local",
+                total_ms,
+                req=req,
+                detail=f"committed_len={rec.committed_len} async=True",
+            )
+            logger.info(
+                "Compact local cache pause (async) rid=%s committed=%d node=%s "
+                "backup_ms=%.3f total_ms=%.3f allow_drain=%s",
+                req.rid,
+                rec.committed_len,
+                rec.backup.node_id,
+                backup_ms,
+                total_ms,
+                req.allow_compact_drain,
+            )
+            completed_rids.append(rid)
+        for rid in completed_rids:
+            pending_backups.pop(rid, None)
 
     def _order_context_engineering_waiting_queue(
         self, waiting_queue: List[Req]
@@ -3940,6 +4103,189 @@ class Scheduler(
         )
         return [victim], preferred_pair_key
 
+    def _async_retraction_enabled(self) -> bool:
+        if os.environ.get("SGLANG_ENABLE_ASYNC_RETRACT", "1") in (
+            "0",
+            "false",
+            "False",
+        ):
+            return False
+        if (
+            self.disaggregation_mode != DisaggregationMode.DECODE
+            or not getattr(self, "enable_decode_hicache", False)
+            or getattr(self, "enable_hisparse", False)
+            or getattr(getattr(self, "tp_worker", None), "is_hybrid_swa", False)
+        ):
+            return False
+        cc = getattr(self.tree_cache, "cache_controller", None)
+        return cc is not None and callable(
+            getattr(type(cc), "submit_retract_d2h", None)
+        )
+
+    def _async_retract_headroom_pages_per_req(self) -> int:
+        raw = os.environ.get("SGLANG_ASYNC_RETRACT_HEADROOM_PAGES_PER_REQ", "1")
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 1
+
+    def _finalize_pending_async_retractions(
+        self, completed_batch: ScheduleBatch
+    ) -> None:
+        if self.disaggregation_mode != DisaggregationMode.DECODE:
+            return
+        prealloc = getattr(self, "disagg_decode_prealloc_queue", None)
+        if prealloc is not None and hasattr(prealloc, "submit_staged_retract_d2h"):
+            prealloc.submit_staged_retract_d2h(completed_batch)
+
+    def _handle_async_retraction(
+        self,
+        batch: ScheduleBatch,
+        *,
+        kv_full_retract_flag: bool,
+        preferred_pair_key: Optional[str] = None,
+    ) -> bool:
+        """Handle KV-pressure retraction or proactive offload asynchronously.
+
+        Returns True if handled (caller should skip synchronous retract_decode).
+        """
+        prealloc = self.disagg_decode_prealloc_queue
+        pending_d2h = getattr(prealloc, "pending_retract_d2h", {})
+        wait_for_overlap = bool(
+            self.enable_overlap
+            and self.last_batch is not None
+            and not self.last_batch.is_empty()
+        )
+        page_size = self.token_to_kv_pool_allocator.page_size
+
+        if not kv_full_retract_flag:
+            headroom_pages = self._async_retract_headroom_pages_per_req()
+            if headroom_pages <= 0 or len(batch.reqs) <= 1 or pending_d2h:
+                return False
+            local_avail = self.token_to_kv_pool_allocator.available_size()
+            if self.server_args.disaggregation_decode_enable_radix_cache:
+                local_avail += self.tree_cache.evictable_size()
+            min_avail = prealloc._compact_resume_min_across_ranks(local_avail)
+            threshold = (
+                batch.new_tokens_required_next_decode()
+                + len(batch.reqs) * headroom_pages * page_size
+            )
+            if min_avail >= threshold:
+                return False
+            victim_indices, keep_indices = batch.select_retract_decode_victims(
+                self.server_args,
+                preferred_pair_key=preferred_pair_key,
+                available_tokens=min_avail,
+                min_victims=1,
+                max_victims=1,
+            )
+            if not victim_indices:
+                return False
+            victim_reqs = [batch.reqs[i] for i in victim_indices]
+            batch.filter_batch(keep_indices=keep_indices)
+            failed = prealloc.stage_async_retract_d2h(
+                victim_reqs,
+                wait_for_result=wait_for_overlap,
+                reason="kv_pressure_proactive",
+            )
+            for req in failed:
+                req.reprocess_reason = "kv_pressure_proactive"
+                release_req(
+                    req=req,
+                    remaing_req_count=len(batch.reqs),
+                    server_args=self.server_args,
+                    req_to_token_pool=self.req_to_token_pool,
+                    token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                    tree_cache=self.tree_cache,
+                    hisparse_coordinator=self.hisparse_coordinator,
+                )
+                self._add_request_to_queue(req, is_retracted=True)
+            self.metrics_reporter.num_retracted_reqs += len(victim_reqs)
+            return True
+
+        # KV full under async retraction: if already-in-flight D2H will free
+        # enough pages for this batch, pause decode instead of over-retracting.
+        needed_tokens = batch.new_tokens_required_next_decode()
+        avail_tokens = self.token_to_kv_pool_allocator.available_size()
+        if self.server_args.disaggregation_decode_enable_radix_cache:
+            avail_tokens += self.tree_cache.evictable_size()
+        inflight_reclaimable = sum(
+            max(0, rec.req.effective_kv_committed_len())
+            for rec in pending_d2h.values()
+        )
+        if pending_d2h and avail_tokens + inflight_reclaimable >= needed_tokens:
+            self._decode_paused_for_async_retract = True
+            return True
+
+        victim_indices, keep_indices = batch.select_retract_decode_victims(
+            self.server_args,
+            preferred_pair_key=preferred_pair_key,
+            available_tokens=avail_tokens,
+            min_victims=1,
+        )
+        if not victim_indices:
+            # Only a single giant non-retractable request remains; let the
+            # legacy path handle OOM abort if no in-flight D2H can save it.
+            if pending_d2h:
+                self._decode_paused_for_async_retract = True
+                return True
+            return False
+
+        victim_reqs = [batch.reqs[i] for i in victim_indices]
+        can_run_shrunk = bool(keep_indices) and batch.check_decode_mem(
+            selected_indices=keep_indices
+        )
+        batch.filter_batch(keep_indices=keep_indices)
+        failed = prealloc.stage_async_retract_d2h(
+            victim_reqs,
+            wait_for_result=wait_for_overlap,
+            reason="kv_pressure",
+        )
+        for req in failed:
+            req.reprocess_reason = "kv_pressure"
+            release_req(
+                req=req,
+                remaing_req_count=len(batch.reqs),
+                server_args=self.server_args,
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
+                tree_cache=self.tree_cache,
+                hisparse_coordinator=self.hisparse_coordinator,
+            )
+            self._add_request_to_queue(req, is_retracted=True)
+
+        self.metrics_reporter.num_retracted_reqs = len(victim_reqs)
+        if self.metrics_reporter.enable_metrics and victim_reqs:
+            self.metrics_reporter.metrics_collector.increment_retracted_reqs(
+                num_retracted_reqs=len(victim_reqs),
+                num_retracted_input_tokens=sum(
+                    len(r.origin_input_ids) for r in victim_reqs
+                ),
+                num_retracted_output_tokens=sum(
+                    len(r.output_ids) for r in victim_reqs
+                ),
+            )
+        self.new_token_ratio_tracker.current = (
+            NewTokenRatioTracker.estimate_new_token_ratio_after_retract(batch.reqs)
+        )
+        if not can_run_shrunk and not batch.is_empty():
+            if batch.check_decode_mem():
+                can_run_shrunk = True
+            elif prealloc.pending_retract_d2h:
+                self._decode_paused_for_async_retract = True
+            else:
+                return False
+
+        logger.warning(
+            "KV cache pool is full. Async retract staged: #victims=%d, "
+            "#remaining_batch=%d, paused_waiting_ack=%s, #inflight_d2h=%d",
+            len(victim_reqs),
+            len(batch.reqs),
+            getattr(self, "_decode_paused_for_async_retract", False),
+            len(prealloc.pending_retract_d2h),
+        )
+        return True
+
     def update_running_batch(
         self,
         batch: ScheduleBatch,
@@ -3961,6 +4307,7 @@ class Scheduler(
         # become evictable, improving batch scheduling headroom.
         if self.enable_hierarchical_cache:
             self.tree_cache.flush_write_through_acks()
+            self._advance_pending_compact_pause_backups()
             if decode_timing is not None:
                 stage_start_ns = decode_timing.record(
                     "flush_write_through_acks", stage_start_ns
@@ -4003,7 +4350,22 @@ class Scheduler(
                     preferred_pair_key,
                 ) = self._retract_paused_compact_for_kv_pressure(batch)
 
-            if kv_full_retract_flag and batch.check_decode_mem():
+            if (
+                kv_full_retract_flag
+                and not batch.check_decode_mem()
+                and self._async_retraction_enabled()
+                and self._handle_async_retraction(
+                    batch,
+                    kv_full_retract_flag=True,
+                    preferred_pair_key=preferred_pair_key,
+                )
+            ):
+                if paused_retracted_reqs:
+                    for req in paused_retracted_reqs:
+                        self._add_request_to_queue(req, is_retracted=True)
+                if decode_timing is not None:
+                    decode_timing.record("retract_decode", stage_start_ns)
+            elif kv_full_retract_flag and batch.check_decode_mem():
                 retracted_reqs = paused_retracted_reqs
                 new_token_ratio = (
                     NewTokenRatioTracker.estimate_new_token_ratio_after_retract(
@@ -4070,6 +4432,8 @@ class Scheduler(
             if decode_timing is not None:
                 decode_timing.record("retract_decode", stage_start_ns)
         else:
+            if self._async_retraction_enabled():
+                self._handle_async_retraction(batch, kv_full_retract_flag=False)
             self.new_token_ratio_tracker.decay_step()
 
         if batch.batch_size() < initial_bs:
@@ -4174,15 +4538,19 @@ class Scheduler(
             paused_ids = {id(req) for req in self.paused_compact_queue}
             if not self._deferred_compact_pause_enabled():
                 actually_paused = []
+                actually_paused_ready = 0
+                pending_backups = getattr(self, "pending_compact_pause_backups", {})
                 for req in retracted_reqs:
                     if id(req) in paused_ids:
                         raise AssertionError(
                             f"Compact request {req.rid} is already cache-paused"
                         )
                     if self._park_compact_in_radix_cache(req):
-                        self.paused_compact_queue.append(req)
                         actually_paused.append(req)
-                self.metrics_reporter.num_paused_reqs += len(actually_paused)
+                        if getattr(req, "rid", None) not in pending_backups:
+                            self.paused_compact_queue.append(req)
+                            actually_paused_ready += 1
+                self.metrics_reporter.num_paused_reqs += actually_paused_ready
                 actually_paused_ids = {id(req) for req in actually_paused}
                 batch.filter_batch(
                     keep_indices=[
@@ -4786,6 +5154,7 @@ class Scheduler(
         idle &= len(self.waiting_queue) == 0
         idle &= len(self.paused_compact_queue) == 0
         idle &= len(self.pending_compact_pause_queue) == 0
+        idle &= len(getattr(self, "pending_compact_pause_backups", ())) == 0
 
         if (
             for_health_check
@@ -4794,6 +5163,9 @@ class Scheduler(
             and self.disagg_decode_prealloc_queue is not None
         ):
             idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
+            idle &= (
+                not self.disagg_decode_prealloc_queue.has_pending_async_retractions()
+            )
 
         if not for_health_check:
             # Grammar queue and prefill inflight queue may not produce batch
@@ -4806,6 +5178,7 @@ class Scheduler(
             if self.disaggregation_mode == DisaggregationMode.DECODE:
                 idle &= len(self.disagg_decode_prealloc_queue.queue) == 0
                 idle &= len(self.disagg_decode_prealloc_queue.retracted_queue) == 0
+                idle &= not self.disagg_decode_prealloc_queue.has_pending_async_retractions()
                 idle &= len(self.disagg_decode_transfer_queue.queue) == 0
                 idle &= len(self.disagg_decode_prealloc_queue.pending_compact_resumes) == 0
                 if self.decode_offload_manager is not None:
@@ -5146,6 +5519,11 @@ class Scheduler(
         add_req("chunked_req", self.chunked_req, running=True)
         for req in self.paused_compact_queue:
             add_req("paused_compact_queue", req)
+        for req in self.pending_compact_pause_queue:
+            add_req("pending_compact_pause_queue", req)
+        for rec in getattr(self, "pending_compact_pause_backups", {}).values():
+            if not rec.cancelled:
+                add_req("pending_compact_pause_backups", rec.req)
         for req in self.waiting_queue:
             add_req("waiting_queue", req)
 
@@ -5161,6 +5539,16 @@ class Scheduler(
                 add_req("disagg_decode_transfer_queue", decode_req.req)
             for req in self.disagg_decode_prealloc_queue.retracted_queue:
                 add_req("disagg_decode_retracted_queue", req)
+            for rec in getattr(
+                self.disagg_decode_prealloc_queue, "pending_retract_d2h", {}
+            ).values():
+                if not rec.cancelled:
+                    add_req("disagg_decode_pending_retract_d2h", rec.req)
+            for rec in getattr(
+                self.disagg_decode_prealloc_queue, "pending_retract_h2d", {}
+            ).values():
+                if not rec.cancelled:
+                    add_req("disagg_decode_pending_retract_h2d", rec.req)
             for req in self.disagg_decode_prealloc_queue.held_rebootstrap_reqs:
                 add_req("disagg_decode_held_rebootstrap_queue", req)
 
@@ -5332,6 +5720,17 @@ class Scheduler(
             if recv_req.abort_all or chunked_req.rid.startswith(recv_req.rid):
                 self._pending_chunked_abort_req = chunked_req
 
+        for rid, rec in list(getattr(self, "pending_compact_pause_backups", {}).items()):
+            if rec.cancelled:
+                continue
+            if recv_req.abort_all or rid.startswith(recv_req.rid):
+                rec.cancelled = True
+                rec.req.is_context_engineering_paused = False
+                self.ipc_channels.send_to_tokenizer.send_output(
+                    AbortReq(rid=rid), rec.req
+                )
+                logger.debug(f"Marked pending compact pause backup cancelled. {rid=}")
+
         remaining_paused_compacts = []
         for req in self.paused_compact_queue:
             if recv_req.abort_all or req.rid.startswith(recv_req.rid):
@@ -5465,19 +5864,49 @@ class Scheduler(
                     logger.debug(f"Abort transfer queue request. {decode_req.req.rid=}")
                     decode_req.kv_receiver.abort()
 
-            # Abort requests already retracted to CPU cache
-            if self.disagg_decode_prealloc_queue.retracted_queue:
+            # Abort requests already retracted to CPU cache or in async D2H/H2D
+            prealloc = self.disagg_decode_prealloc_queue
+            for rid, rec in list(getattr(prealloc, "pending_retract_d2h", {}).items()):
+                if rec.cancelled:
+                    continue
+                if recv_req.abort_all or rid.startswith(recv_req.rid):
+                    rec.cancelled = True
+                    self.ipc_channels.send_to_tokenizer.send_output(
+                        AbortReq(rid=rid), rec.req
+                    )
+                    if rec.waiting_for_result and rec.ack is None:
+                        # No DMA submitted yet; wait for overlap submit hook or
+                        # clean up immediately if not in last_batch.
+                        if (
+                            self.last_batch is None
+                            or rec.req not in self.last_batch.reqs
+                        ):
+                            prealloc.pending_retract_d2h.pop(rid, None)
+                            if rec.req.req_pool_idx is not None:
+                                release_kv_cache(
+                                    rec.req, self.tree_cache, is_insert=False
+                                )
+            for rid, rec in list(getattr(prealloc, "pending_retract_h2d", {}).items()):
+                if rec.cancelled:
+                    continue
+                if recv_req.abort_all or rid.startswith(recv_req.rid):
+                    rec.cancelled = True
+                    self.ipc_channels.send_to_tokenizer.send_output(
+                        AbortReq(rid=rid), rec.req
+                    )
+            if prealloc.retracted_queue:
                 remaining_retracted = []
-                for decode_req in self.disagg_decode_prealloc_queue.retracted_queue:
+                for decode_req in prealloc.retracted_queue:
                     if recv_req.abort_all or decode_req.rid.startswith(recv_req.rid):
                         assert hasattr(decode_req, "kv_cache_cpu")
+                        prealloc.free_async_retract_host_copy(decode_req.kv_cache_cpu)
                         del decode_req.kv_cache_cpu
                         self.ipc_channels.send_to_tokenizer.send_output(
                             AbortReq(rid=decode_req.rid), decode_req
                         )
                     else:
                         remaining_retracted.append(decode_req)
-                self.disagg_decode_prealloc_queue.retracted_queue = remaining_retracted
+                prealloc.retracted_queue = remaining_retracted
 
         # Delete requests in the running batch
         if self.ps.pp_size == 1:
@@ -5542,6 +5971,15 @@ class Scheduler(
         cache_paused_reqs = []
         if self.disaggregation_mode == DisaggregationMode.DECODE:
             prealloc = self.disagg_decode_prealloc_queue
+            if getattr(self, "pending_compact_pause_backups", None):
+                self.tree_cache.cache_controller.write_stream.synchronize()
+                self.tree_cache.writing_check(write_back=True)
+                self._advance_pending_compact_pause_backups()
+            if prealloc.has_pending_async_retractions():
+                drained_retract_reqs = prealloc.drain_async_retractions()
+                for req in drained_retract_reqs:
+                    if req not in retract_reqs:
+                        retract_reqs.append(req)
             if prealloc.pending_compact_resumes:
                 # Management operation: generation is already paused. Drain
                 # the load stream before releasing any request allocations.

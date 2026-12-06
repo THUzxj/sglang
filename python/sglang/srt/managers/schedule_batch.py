@@ -2902,6 +2902,105 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         evict_from_tree_cache(self.tree_cache, num_tokens)
         return self.token_to_kv_pool_allocator.available_size() >= num_tokens
 
+    def select_retract_decode_victims(
+        self,
+        server_args: ServerArgs,
+        *,
+        preferred_pair_key: Optional[str] = None,
+        available_tokens: Optional[int] = None,
+        min_victims: int = 1,
+        max_victims: Optional[int] = None,
+        allow_empty: bool = False,
+    ) -> Tuple[List[int], List[int]]:
+        """Select retraction victims without mutating GPU pools or evicting radix.
+
+        Preserves ``retract_decode``'s victim order and Pair compact-before-main
+        eviction semantics. Returns ``(victim_indices, keep_indices)``.
+        """
+        sorted_indices = self._get_decode_retraction_order(self.reqs, server_args)
+        if available_tokens is None:
+            available_tokens = self.token_to_kv_pool_allocator.available_size()
+            if hasattr(self.tree_cache, "evictable_size"):
+                available_tokens += self.tree_cache.evictable_size()
+
+        victim_indices: List[int] = []
+        continue_pair_key = preferred_pair_key
+        while sorted_indices:
+            enough_victims = len(victim_indices) >= min_victims
+            if enough_victims:
+                if max_victims is not None and len(victim_indices) >= max_victims:
+                    break
+                if (
+                    self.new_tokens_required_next_decode(sorted_indices)
+                    <= available_tokens
+                ):
+                    break
+
+            idx = None
+            if continue_pair_key is not None:
+                idx = next(
+                    (
+                        candidate
+                        for candidate in reversed(sorted_indices)
+                        if self.reqs[candidate].context_engineering_pair_key
+                        == continue_pair_key
+                    ),
+                    None,
+                )
+
+            if idx is None:
+                idx = sorted_indices[-1]
+                candidate_req = self.reqs[idx]
+                pair_key = (
+                    candidate_req.context_engineering_pair_key
+                    if server_args.enable_pair_scheduler
+                    and candidate_req.is_context_engineering_request()
+                    else None
+                )
+                if pair_key:
+                    idx = next(
+                        (
+                            candidate
+                            for candidate in reversed(sorted_indices)
+                            if self.reqs[candidate].context_engineering_pair_key
+                            == pair_key
+                            and self.reqs[candidate].is_context_engineering_compact()
+                        ),
+                        idx,
+                    )
+
+            req = self.reqs[idx]
+            pair_key = (
+                req.context_engineering_pair_key
+                if server_args.enable_pair_scheduler
+                and req.is_context_engineering_request()
+                else None
+            )
+            pair_members_remaining = [
+                candidate
+                for candidate in sorted_indices
+                if candidate != idx
+                and pair_key is not None
+                and self.reqs[candidate].context_engineering_pair_key == pair_key
+                and self.reqs[candidate].is_context_engineering_request()
+            ]
+
+            if (
+                not allow_empty
+                and len(sorted_indices) == 1
+                and continue_pair_key is None
+                and not req.is_context_engineering_compact()
+            ):
+                break
+
+            sorted_indices.remove(idx)
+            victim_indices.append(idx)
+            continue_pair_key = pair_key if pair_members_remaining else None
+
+        keep_set = set(sorted_indices)
+        keep_indices = [i for i in range(len(self.reqs)) if i in keep_set]
+        return victim_indices, keep_indices
+
     def retract_decode(
         self,
         server_args: ServerArgs,

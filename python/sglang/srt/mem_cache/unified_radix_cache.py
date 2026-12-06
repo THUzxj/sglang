@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from queue import Empty, Queue
 from typing import TYPE_CHECKING, Iterator, NamedTuple, Optional, Sequence, TypeVar
@@ -110,6 +111,19 @@ class _OngoingWriteThrough(NamedTuple):
     num_tokens: int = 0
     estimated_bytes: Optional[int] = None
     write_back: bool = False
+    deferred_mamba_transfers: Optional[list[PoolTransfer]] = None
+
+
+@dataclass
+class PendingCompactPauseBackup:
+    """Tracks an asynchronous compact pause backup waiting on HiCache write ACKs."""
+
+    node_id: NodeId
+    temp_device_lock: Optional[DecLockRefParams]
+    pending_ack_ids: set[int]
+    submitted_at: float
+    host_locks: Optional[list[tuple[NodeId, DecLockRefParams]]] = None
+    temp_host_locks: Optional[list[tuple[NodeId, DecLockRefParams]]] = None
 
 
 class _OngoingLoadBack(NamedTuple):
@@ -306,7 +320,9 @@ class UnifiedRadixCache(BasePrefixCache):
         # Reset Controller.
         self.session.slots.clear()
         self.ongoing_write_through: dict[int, _OngoingWriteThrough] = {}
+        self._next_write_ack_id: int = 1
         self.ongoing_load_back: dict[int, _OngoingLoadBack] = {}
+        self._last_synced_retract_ready_counts: tuple[int, int] = (0, 0)
         self.enable_storage = False
         self.prefetch_loaded_tokens_by_reqid: dict[str, int] = {}
         self.ongoing_prefetch: dict[str, _OngoingPrefetch] = {}
@@ -860,6 +876,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 start_pos=protected_len,
             )
 
+        if (
+            is_insert
+            and result is not None
+            and result.last_device_node is not None
+            and getattr(req, "is_context_engineering_cache_parking", False)
+        ):
+            # Acquire a temporary device lock on the inserted node BEFORE
+            # releasing the request's own prefix lock so there is no unlocked
+            # window between cache_finished_req and async pause protection.
+            pinned_lock = self.inc_lock_ref(result.last_device_node).to_dec_params()
+            req._cache_pause_temp_device_lock = (result.last_device_node, pinned_lock)
+
         self._dec_req_lock(req, skip_swa=req.swa_prefix_lock_released)
 
         if is_insert and result is not None and result.last_device_node is not None:
@@ -1030,11 +1058,13 @@ class UnifiedRadixCache(BasePrefixCache):
         if isinstance(action, ComponentAction):
             self.components[action.component_type].apply_component_action(action)
         elif isinstance(action, ReplaceWriteThroughOnNodeSplit):
-            self._replace_pending_write_through_node(
-                action.ack_id,
-                action.old_node_id,
-                [action.new_node_id, action.new_child_node_id],
-            )
+            ack_ids = action.ack_ids or (action.ack_id,)
+            for ack_id in ack_ids:
+                self._replace_pending_write_through_node(
+                    ack_id,
+                    action.old_node_id,
+                    [action.new_node_id, action.new_child_node_id],
+                )
         elif isinstance(action, FreeDeviceKV):
             # tree values are page-aligned copies of a kv row: page-exact segments
             for indices in action.indices:
@@ -1068,62 +1098,25 @@ class UnifiedRadixCache(BasePrefixCache):
         self._free_values(result.device_frees, result.host_frees)
         return result.tracker.get(component_type, 0)
 
-    def protect_cache_paused_node(
+    def _alloc_write_ack_id(self) -> int:
+        ack_id = getattr(self, "_next_write_ack_id", 1)
+        self._next_write_ack_id = ack_id + 1
+        return ack_id
+
+    def _collect_path_pending_write_acks(self, node) -> set[int]:
+        ack_ids: set[int] = set()
+        cur = node
+        while cur is not None and cur.parent is not None:
+            for ack_id in cur.write_through_pending_ids:
+                if ack_id in self.ongoing_write_through:
+                    ack_ids.add(ack_id)
+            cur = cur.parent
+        return ack_ids
+
+    def _acquire_pause_host_locks(
         self, node_id: NodeId
     ) -> Optional[list[tuple[NodeId, DecLockRefParams]]]:
-        """Back up and pin a paused decode prefix in L2 without pinning its L1 slots.
-
-        The host lock prevents a later host-LRU eviction from forcing a PD
-        re-prefill.  It is intentionally separate from inc_lock_ref: the GPU KV
-        and Mamba checkpoint remain evictable while the compact is parked.
-        """
-        if self.cache_controller is None:
-            logger.error(
-                "Paused-node protection failed: no cache_controller node=%s",
-                node_id,
-            )
-            return None
         node = self.tree_core.node_by_id(node_id)
-        full = node.component_data[ComponentType.FULL]
-        mamba = (
-            node.component_data[ComponentType.MAMBA]
-            if self.supports_mamba()
-            else None
-        )
-        logger.debug(
-            "Paused-node protection begin: node=%s parent=%s backuped=%s "
-            "full_device=%s full_host=%s mamba_device=%s mamba_host=%s "
-            "pending_write=%s ongoing_write_ids=%s",
-            node_id,
-            node.parent.id if node.parent is not None else None,
-            node.backuped,
-            full.value is not None,
-            full.host_value is not None,
-            mamba is not None and mamba.value is not None,
-            mamba is not None and mamba.host_value is not None,
-            node.write_through_pending_id,
-            list(self.ongoing_write_through),
-        )
-        if not node.backuped:
-            action = self.tree_core._build_backup_kv_action(node, write_back=True)
-            logger.debug(
-                "Paused-node backup requested: node=%s action_nodes=%s",
-                node_id,
-                action.node_ids,
-            )
-            self._execute_and_commit_kv_backup(action, write_back=True)
-            self.writing_check(write_back=True)
-            logger.debug(
-                "Paused-node backup drained: node=%s backuped=%s full_host=%s "
-                "mamba_host=%s pending_write=%s ongoing_write_ids=%s",
-                node_id,
-                node.backuped,
-                node.component_data[ComponentType.FULL].host_value is not None,
-                self.supports_mamba()
-                and node.component_data[ComponentType.MAMBA].host_value is not None,
-                node.write_through_pending_id,
-                list(self.ongoing_write_through),
-            )
         if not node.backuped:
             logger.error(
                 "Paused-node protection failed: Full KV backup missing "
@@ -1136,33 +1129,13 @@ class UnifiedRadixCache(BasePrefixCache):
             return None
         if (
             self.supports_mamba()
-            and node.component_data[ComponentType.MAMBA].value is not None
             and node.component_data[ComponentType.MAMBA].host_value is None
         ):
-            if not self._execute_mamba_only_backup(
-                node_id, node.component_data[ComponentType.MAMBA]
-            ):
-                logger.error(
-                    "Paused-node protection failed: Mamba-only backup failed "
-                    "node=%s full_host=%s",
-                    node_id,
-                    node.component_data[ComponentType.FULL].host_value is not None,
-                )
-                return None
-        mamba_nodes = []
-        if self.supports_mamba():
-            pending = [node]
-            while pending:
-                candidate = pending.pop()
-                if candidate.component_data[ComponentType.MAMBA].host_value is not None:
-                    mamba_nodes.append(candidate)
-                pending.extend(candidate.children.values())
-        if self.supports_mamba() and not mamba_nodes:
             host_pool = self.components[ComponentType.MAMBA]._mamba_pool_host
             logger.error(
-                "Paused-node protection failed: Mamba backup missing "
-                "node=%s full_host=%s "
-                "mamba_host_available=%s pending_write=%s ongoing_write_ids=%s",
+                "Paused-node protection failed: exact-node Mamba backup missing "
+                "node=%s full_host=%s mamba_host_available=%s pending_write=%s "
+                "ongoing_write_ids=%s",
                 node_id,
                 node.component_data[ComponentType.FULL].host_value is not None,
                 host_pool.available_size() if host_pool is not None else None,
@@ -1170,38 +1143,199 @@ class UnifiedRadixCache(BasePrefixCache):
                 list(self.ongoing_write_through),
             )
             return None
-        lock_nodes = [node_id]
-        lock_nodes.extend(
-            mamba_node.id for mamba_node in mamba_nodes if mamba_node.id != node_id
-        )
-        host_locks = []
-        try:
-            for lock_node_id in lock_nodes:
-                host_locks.append(
-                    (
-                        lock_node_id,
-                        self.inc_host_lock_ref(lock_node_id).to_dec_params(),
-                    )
-                )
-        except Exception:
-            self.dec_host_lock_refs(host_locks)
-            raise
+        host_locks = [(node_id, self.inc_host_lock_ref(node_id).to_dec_params())]
         self.tree_core.register_paused_host_lock_lease(host_locks)
         logger.debug(
-            "Paused-node protection established: node=%s mamba_nodes=%s "
-            "full_host=%s mamba_host=%s pending_write=%s",
+            "Paused-node protection established: node=%s full_host=%s "
+            "mamba_host=%s pending_write=%s",
             node_id,
-            [mamba_node.id for mamba_node in mamba_nodes],
             node.component_data[ComponentType.FULL].host_value is not None,
-            bool(mamba_nodes),
+            self.supports_mamba()
+            and node.component_data[ComponentType.MAMBA].host_value is not None,
             node.write_through_pending_id,
         )
         return host_locks
 
+    def _release_temp_pause_locks(self, backup: PendingCompactPauseBackup) -> None:
+        if backup.temp_host_locks:
+            for lock_nid, params in reversed(backup.temp_host_locks):
+                self.dec_host_lock_ref(lock_nid, params)
+            backup.temp_host_locks = None
+        if backup.temp_device_lock is not None:
+            self.dec_lock_ref(backup.node_id, backup.temp_device_lock)
+            backup.temp_device_lock = None
+
+    def prepare_cache_paused_node(
+        self,
+        node_id: NodeId,
+        *,
+        temp_device_lock: Optional[DecLockRefParams] = None,
+    ) -> Optional[PendingCompactPauseBackup]:
+        """Prepare host backup for a paused decode prefix without blocking on DMA.
+
+        Acquires or adopts a temporary device lock covering ``node_id`` until all
+        required Full KV and exact-node Mamba host writes complete and the
+        permanent pause host lock is established.
+        """
+        if self.cache_controller is None:
+            if temp_device_lock is not None:
+                self.dec_lock_ref(node_id, temp_device_lock)
+            logger.error(
+                "Paused-node protection failed: no cache_controller node=%s",
+                node_id,
+            )
+            return None
+
+        if temp_device_lock is None:
+            temp_device_lock = self.inc_lock_ref(node_id).to_dec_params()
+
+        node = self.tree_core.node_by_id(node_id)
+        # Protect the deepest already-backed ancestor so evict_host during
+        # missing-node allocation cannot evict this request's own prefix.
+        temp_host_locks: list[tuple[NodeId, DecLockRefParams]] = []
+        cur = node
+        while cur is not None and cur.parent is not None:
+            if cur.backuped:
+                temp_host_locks.append(
+                    (cur.id, self.inc_host_lock_ref(cur.id).to_dec_params())
+                )
+                break
+            cur = cur.parent
+
+        def _cleanup_on_failure(pending_acks: set[int]) -> None:
+            if pending_acks:
+                # Some DMA was already submitted; wait for it before releasing
+                # the temporary device/host protection to avoid UAF on DMA.
+                self.writing_check(write_back=True)
+            for lock_nid, params in reversed(temp_host_locks):
+                self.dec_host_lock_ref(lock_nid, params)
+            self.dec_lock_ref(node_id, temp_device_lock)
+
+        pending_ack_ids = self._collect_path_pending_write_acks(node)
+        if not node.backuped:
+            action = self.tree_core._build_backup_kv_action(node, write_back=True)
+            logger.debug(
+                "Paused-node async backup requested: node=%s action_nodes=%s",
+                node_id,
+                action.node_ids,
+            )
+            self._execute_and_commit_kv_backup(
+                action, write_back=True, async_mamba=True
+            )
+            pending_ack_ids.update(self._collect_path_pending_write_acks(node))
+        if not node.backuped:
+            logger.error(
+                "Paused-node protection failed: Full KV backup missing "
+                "node=%s full_device=%s full_host=%s pending_write=%s",
+                node_id,
+                node.component_data[ComponentType.FULL].value is not None,
+                node.component_data[ComponentType.FULL].host_value is not None,
+                node.write_through_pending_id,
+            )
+            _cleanup_on_failure(pending_ack_ids)
+            return None
+
+        if self.supports_mamba():
+            mamba = node.component_data[ComponentType.MAMBA]
+            has_pending_mamba = any(
+                self.ongoing_write_through[ack_id].deferred_mamba_transfers is not None
+                for ack_id in node.write_through_pending_ids
+                if ack_id in self.ongoing_write_through
+            )
+            if mamba.host_value is None and not has_pending_mamba:
+                if mamba.value is None:
+                    logger.error(
+                        "Paused-node protection failed: Mamba checkpoint missing on "
+                        "device and host node=%s",
+                        node_id,
+                    )
+                    _cleanup_on_failure(pending_ack_ids)
+                    return None
+                mamba_host_pool = self.components[ComponentType.MAMBA]._mamba_pool_host
+                if mamba_host_pool.available_size() < 1:
+                    self.evict_host(1, ComponentType.MAMBA)
+                mamba_ack_id = self._execute_mamba_only_backup(
+                    node_id, mamba, wait_complete=False
+                )
+                if mamba_ack_id is None:
+                    logger.error(
+                        "Paused-node protection failed: Mamba-only backup failed "
+                        "node=%s full_host=%s",
+                        node_id,
+                        node.component_data[ComponentType.FULL].host_value is not None,
+                    )
+                    _cleanup_on_failure(pending_ack_ids)
+                    return None
+                pending_ack_ids.add(mamba_ack_id)
+
+        backup = PendingCompactPauseBackup(
+            node_id=node_id,
+            temp_device_lock=temp_device_lock,
+            pending_ack_ids=pending_ack_ids,
+            submitted_at=time.perf_counter(),
+            temp_host_locks=temp_host_locks or None,
+        )
+        # Fast path: if all host backups are already completed, establish the
+        # permanent host lock and release temporary locks on this tick.
+        if not backup.pending_ack_ids:
+            if not self.try_complete_cache_paused_node(backup):
+                return None
+        return backup
+
+    def try_complete_cache_paused_node(
+        self, backup: PendingCompactPauseBackup
+    ) -> bool:
+        """Advance a pending pause backup; returns True once host locks are held."""
+        if backup.host_locks is not None:
+            return True
+        backup.pending_ack_ids.intersection_update(self.ongoing_write_through)
+        if backup.pending_ack_ids:
+            return False
+        host_locks = self._acquire_pause_host_locks(backup.node_id)
+        self._release_temp_pause_locks(backup)
+        if host_locks is None:
+            return False
+        backup.host_locks = host_locks
+        return True
+
+    def try_cancel_cache_paused_node(
+        self, backup: PendingCompactPauseBackup
+    ) -> bool:
+        """Clean up a cancelled pending pause backup once its DMA ACKs complete."""
+        backup.pending_ack_ids.intersection_update(self.ongoing_write_through)
+        if backup.pending_ack_ids:
+            return False
+        if backup.host_locks is not None:
+            self.dec_host_lock_refs(backup.host_locks)
+            backup.host_locks = None
+        self._release_temp_pause_locks(backup)
+        return True
+
+    def protect_cache_paused_node(
+        self, node_id: NodeId
+    ) -> Optional[list[tuple[NodeId, DecLockRefParams]]]:
+        """Back up and pin a paused decode prefix in L2 without pinning its L1 slots.
+
+        Synchronous compatibility wrapper around ``prepare_cache_paused_node`` and
+        ``try_complete_cache_paused_node``.
+        """
+        backup = self.prepare_cache_paused_node(node_id)
+        if backup is None:
+            return None
+        if backup.host_locks is None:
+            self.writing_check(write_back=True)
+            if not self.try_complete_cache_paused_node(backup):
+                return None
+        return backup.host_locks
+
     # ---- HiCache: Backup / LoadBack ----
 
     def _execute_and_commit_kv_backup(
-        self, action: BackupKV, write_back: bool = False
+        self,
+        action: BackupKV,
+        write_back: bool = False,
+        *,
+        async_mamba: bool = False,
     ) -> int:
         """Run a backup action top-down, stopping at the first failed backup."""
         written = 0
@@ -1214,8 +1348,17 @@ class UnifiedRadixCache(BasePrefixCache):
                     if self.supports_mamba()
                     else None
                 )
-                missing_component_backup = mamba is not None and (
-                    mamba.value is not None and mamba.host_value is None
+                has_pending_mamba = any(
+                    self.ongoing_write_through[ack_id].deferred_mamba_transfers
+                    is not None
+                    for ack_id in node.write_through_pending_ids
+                    if ack_id in self.ongoing_write_through
+                )
+                missing_component_backup = (
+                    mamba is not None
+                    and mamba.value is not None
+                    and mamba.host_value is None
+                    and not has_pending_mamba
                 )
                 logger.debug(
                     "HiCache backup skipped: node=%s already_full_backuped="
@@ -1227,7 +1370,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     missing_component_backup,
                 )
                 if missing_component_backup:
-                    self._execute_mamba_only_backup(node_id, mamba)
+                    self._execute_mamba_only_backup(
+                        node_id, mamba, wait_complete=not async_mamba
+                    )
                 continue
             device_value, comp_xfers = self.tree_core.build_backup_spec(node_id)
             sidecar_xfers = self._build_backup_sidecar(device_value, comp_xfers)
@@ -1294,8 +1439,9 @@ class UnifiedRadixCache(BasePrefixCache):
                     num_tokens,
                     estimated_bytes,
                 )
+            ack_id = self._alloc_write_ack_id()
             host_indices = self._execute_kv_backup(
-                node_id, device_value, comp_xfers, sidecar_xfers
+                node_id, device_value, comp_xfers, sidecar_xfers, ack_id=ack_id
             )
             # Virtual L2 has a deliberately bounded logical capacity. A hybrid
             # Mamba checkpoint can exhaust its much smaller slot pool before
@@ -1339,6 +1485,7 @@ class UnifiedRadixCache(BasePrefixCache):
                     device_value,
                     kv_only_comp_xfers,
                     kv_only_sidecar_xfers,
+                    ack_id=ack_id,
                 )
                 if host_indices is not None:
                     comp_xfers = kv_only_comp_xfers
@@ -1371,9 +1518,10 @@ class UnifiedRadixCache(BasePrefixCache):
             self.tree_core.commit_backup(node_id, host_indices, comp_xfers)
             committed_node = self.tree_core.node_by_id(node_id)
             logger.debug(
-                "HiCache backup committed: node=%s write_back=%s kv_host_tokens=%s "
+                "HiCache backup committed: node=%s ack_id=%s write_back=%s kv_host_tokens=%s "
                 "full_host=%s mamba_host=%s mamba_device=%s pending_before_track=%s",
                 node_id,
+                ack_id,
                 write_back,
                 len(host_indices),
                 committed_node.component_data[ComponentType.FULL].host_value is not None,
@@ -1389,6 +1537,7 @@ class UnifiedRadixCache(BasePrefixCache):
             self._track_write_through_node(
                 node_id,
                 lock_params,
+                ack_id=ack_id,
                 started_at=started_at,
                 num_tokens=num_tokens,
                 estimated_bytes=estimated_bytes,
@@ -1397,7 +1546,9 @@ class UnifiedRadixCache(BasePrefixCache):
             written = len(host_indices)
         return written
 
-    def _execute_mamba_only_backup(self, node_id: NodeId, mamba) -> bool:
+    def _execute_mamba_only_backup(
+        self, node_id: NodeId, mamba, *, wait_complete: bool = True
+    ) -> Optional[int]:
         """Back up a missing Mamba checkpoint without touching existing Full KV."""
         device_value = mamba.value
         if device_value is None:
@@ -1405,23 +1556,24 @@ class UnifiedRadixCache(BasePrefixCache):
                 "Mamba-only backup unavailable: node=%s device checkpoint missing",
                 node_id,
             )
-            return False
+            return None
         node = self.tree_core.node_by_id(node_id)
         transfers = self.components[ComponentType.MAMBA].build_hicache_transfers(
             node, CacheTransferPhase.BACKUP_HOST
         )
         if not transfers:
             logger.error("Mamba-only backup unavailable: node=%s no transfer spec", node_id)
-            return False
-        mamba_transfers = transfers
+            return None
+        mamba_transfers = list(transfers)
         empty_full_indices = device_value.new_empty((0,))
         sidecar_transfers = self._build_backup_sidecar(
             empty_full_indices, {ComponentType.MAMBA: mamba_transfers}
         )
         transfers.extend(sidecar_transfers)
+        ack_id = self._alloc_write_ack_id()
         lock_params = self.inc_lock_ref(node_id).to_dec_params()
         host_indices = self.cache_controller.write(
-            empty_full_indices, node_id=node_id, extra_pools=transfers
+            empty_full_indices, node_id=ack_id, extra_pools=transfers
         )
         if host_indices is None:
             self.dec_lock_ref(node_id, lock_params)
@@ -1430,23 +1582,28 @@ class UnifiedRadixCache(BasePrefixCache):
                 node_id,
                 self.components[ComponentType.MAMBA]._mamba_pool_host.available_size(),
             )
-            return False
-        self._track_write_through_node(node_id, lock_params, write_back=True)
-        logger.info(
-            "Mamba-only backup submitted: node=%s full_host_preserved=%s "
-            "mamba_host=%s",
+            return None
+        self._track_write_through_node(
             node_id,
+            lock_params,
+            ack_id=ack_id,
+            write_back=True,
+            deferred_mamba_transfers=mamba_transfers,
+        )
+        logger.info(
+            "Mamba-only backup submitted: node=%s ack_id=%s async=%s "
+            "full_host_preserved=%s mamba_host=%s",
+            node_id,
+            ack_id,
+            not wait_complete,
             node.component_data[ComponentType.FULL].host_value is not None,
             node.component_data[ComponentType.MAMBA].host_value is not None,
         )
-        self.writing_check(write_back=True)
-        self.components[ComponentType.MAMBA].commit_hicache_transfer(
-            node,
-            CacheTransferPhase.BACKUP_HOST,
-            transfers=mamba_transfers,
-            cache_actions=[],
-        )
-        return node.component_data[ComponentType.MAMBA].host_value is not None
+        if wait_complete:
+            self.writing_check(write_back=True)
+            if node.component_data[ComponentType.MAMBA].host_value is None:
+                return None
+        return ack_id
 
     def _build_backup_sidecar(self, device_value, comp_xfers):
         """Gather sidecar transfer spec."""
@@ -1455,7 +1612,15 @@ class UnifiedRadixCache(BasePrefixCache):
             CacheTransferPhase.BACKUP_HOST, kv_xfer, comp_xfers
         )
 
-    def _execute_kv_backup(self, node_id, device_value, comp_xfers, sidecar_xfers):
+    def _execute_kv_backup(
+        self,
+        node_id,
+        device_value,
+        comp_xfers,
+        sidecar_xfers,
+        *,
+        ack_id: Optional[int] = None,
+    ):
         """Execute Backup action."""
         kv_tokens = len(device_value)
         host_avail = self.cache_controller.mem_pool_host.available_size()
@@ -1490,7 +1655,9 @@ class UnifiedRadixCache(BasePrefixCache):
         if _WAIT_LOG_THRESHOLD_MS > 0:
             submit_start = time.perf_counter()
         host_indices = self.cache_controller.write(
-            device_value, node_id=node_id, extra_pools=aux_xfers or None
+            device_value,
+            node_id=node_id if ack_id is None else ack_id,
+            extra_pools=aux_xfers or None,
         )
         if _WAIT_LOG_THRESHOLD_MS > 0:
             elapsed_ms = (time.perf_counter() - submit_start) * 1000
@@ -1513,13 +1680,16 @@ class UnifiedRadixCache(BasePrefixCache):
         node_id: NodeId,
         lock_params: Optional[DecLockRefParams],
         *,
+        ack_id: Optional[int] = None,
         started_at: float = 0.0,
         num_tokens: int = 0,
         estimated_bytes: Optional[int] = None,
         write_back: bool = False,
-    ) -> None:
-        self.tree_core.mark_write_through_pending(node_id)
-        self.ongoing_write_through[node_id] = _OngoingWriteThrough(
+        deferred_mamba_transfers: Optional[list[PoolTransfer]] = None,
+    ) -> int:
+        effective_ack_id = node_id if ack_id is None else ack_id
+        self.tree_core.mark_write_through_pending(node_id, ack_id=effective_ack_id)
+        self.ongoing_write_through[effective_ack_id] = _OngoingWriteThrough(
             node_id,
             lock_params,
             [node_id],
@@ -1527,7 +1697,9 @@ class UnifiedRadixCache(BasePrefixCache):
             num_tokens,
             estimated_bytes,
             write_back,
+            deferred_mamba_transfers,
         )
+        return effective_ack_id
 
     def _replace_pending_write_through_node(
         self, ack_id: int, old_node_id: NodeId, new_node_ids: list[NodeId]
@@ -1567,8 +1739,15 @@ class UnifiedRadixCache(BasePrefixCache):
             pending.write_back,
             list(self.ongoing_write_through),
         )
-        self.tree_core.finish_write_through(publish_node_ids, ack_id)
         node = self.tree_core.node_by_id(lock_node_id)
+        if pending.deferred_mamba_transfers:
+            self.components[ComponentType.MAMBA].commit_hicache_transfer(
+                node,
+                CacheTransferPhase.BACKUP_HOST,
+                transfers=pending.deferred_mamba_transfers,
+                cache_actions=[],
+            )
+        self.tree_core.finish_write_through(publish_node_ids, ack_id)
         logger.debug(
             "HiCache backup ACK committed: ack_id=%s node=%s full_host=%s "
             "mamba_host=%s pending_write=%s",
@@ -1592,8 +1771,9 @@ class UnifiedRadixCache(BasePrefixCache):
             )
             logger.debug(
                 "HiCache L1->L2 write-through finish: "
-                "node_id=%d policy=%s tokens=%d estimated_bytes=%s "
+                "node_id=%d ack_id=%d policy=%s tokens=%d estimated_bytes=%s "
                 "elapsed_ms=%.3f effective_bandwidth_gb_s=%s",
+                lock_node_id,
                 ack_id,
                 self.cache_controller.write_policy,
                 pending.num_tokens,
@@ -2508,18 +2688,32 @@ class UnifiedRadixCache(BasePrefixCache):
             ready_count += 1
         return ready_count
 
+    def pop_synced_retract_ready_counts(self) -> tuple[int, int]:
+        """Return and clear the collective (d2h, h2d) retract ACK counts."""
+        counts = getattr(self, "_last_synced_retract_ready_counts", (0, 0))
+        self._last_synced_retract_ready_counts = (0, 0)
+        return counts
+
     def _sync_hicache_ready_counts(
         self,
-    ) -> tuple[int, int, tuple[int, ...], tuple[PoolName, ...]]:
+    ) -> tuple[int, int, int, int, tuple[int, ...], tuple[PoolName, ...]]:
         cc = self.cache_controller
         if cc is None:
             write_acks = 0
             load_acks = 0
+            retract_d2h_acks = 0
+            retract_h2d_acks = 0
             storage_queue_sizes = ()
             extra_pool_names = ()
         else:
             write_acks = self._count_ready_acks(cc.ack_write_queue)
             load_acks = self._count_ready_acks(cc.ack_load_queue)
+            retract_d2h_acks = self._count_ready_acks(
+                getattr(cc, "ack_retract_d2h_queue", ())
+            )
+            retract_h2d_acks = self._count_ready_acks(
+                getattr(cc, "ack_retract_h2d_queue", ())
+            )
             extra_release_queues = getattr(cc, "extra_host_mem_release_queues", {})
             extra_pool_names = (
                 tuple(extra_release_queues) if self.enable_storage else ()
@@ -2540,6 +2734,8 @@ class UnifiedRadixCache(BasePrefixCache):
             [
                 write_acks,
                 load_acks,
+                retract_d2h_acks,
+                retract_h2d_acks,
                 *storage_queue_sizes,
             ],
             dtype=torch.int,
@@ -2564,7 +2760,9 @@ class UnifiedRadixCache(BasePrefixCache):
         return (
             count_values[0],
             count_values[1],
-            tuple(count_values[2:]),
+            count_values[2],
+            count_values[3],
+            tuple(count_values[4:]),
             extra_pool_names,
         )
 
@@ -2705,15 +2903,40 @@ class UnifiedRadixCache(BasePrefixCache):
         if self.pp_size != 1:
             self.writing_check()
             self.loading_check()
+            if self.cache_controller is not None:
+                cc = self.cache_controller
+                retract_counts = torch.tensor(
+                    [
+                        self._count_ready_acks(
+                            getattr(cc, "ack_retract_d2h_queue", ())
+                        ),
+                        self._count_ready_acks(
+                            getattr(cc, "ack_retract_h2d_queue", ())
+                        ),
+                    ],
+                    dtype=torch.int,
+                    device="cpu",
+                )
+                self._all_reduce(retract_counts, torch.distributed.ReduceOp.MIN)
+                self._last_synced_retract_ready_counts = (
+                    int(retract_counts[0].item()),
+                    int(retract_counts[1].item()),
+                )
             if self.enable_storage:
                 self.drain_storage_control_queues()
         else:
             (
                 write_finish_count,
                 load_finish_count,
+                retract_d2h_count,
+                retract_h2d_count,
                 storage_queue_sizes,
                 extra_pool_names,
             ) = self._sync_hicache_ready_counts()
+            self._last_synced_retract_ready_counts = (
+                retract_d2h_count,
+                retract_h2d_count,
+            )
             self.writing_check(finish_count=write_finish_count)
             self.loading_check(finish_count=load_finish_count)
 
