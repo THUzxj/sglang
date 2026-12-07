@@ -979,12 +979,32 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params.value = values
         result = self.insert(insert_params)
 
-        # Match prefix
-        match_result = self.match_prefix(
-            MatchPrefixParams(key=radix_key, match_full_kv_only=full_kv_only)
-        )
-        new_indices = match_result.device_indices
-        new_last_node = match_result.last_device_node
+        # Collect FULL device indices directly from the inserted leaf when safe,
+        # avoiding a redundant root-to-leaf match_prefix() walk.
+        fast_collected = None
+        if (
+            not self.disable
+            and full_kv_only
+            and not self.supports_swa()
+            and result.last_device_node is not None
+        ):
+            fast_collected = self.tree_core.collect_full_kv_indices_to_node(
+                result.last_device_node
+            )
+            if (
+                fast_collected is not None
+                and len(fast_collected[0]) != page_aligned_len
+            ):
+                fast_collected = None
+
+        if fast_collected is not None:
+            new_indices, new_last_node = fast_collected
+        else:
+            match_result = self.match_prefix(
+                MatchPrefixParams(key=radix_key, match_full_kv_only=full_kv_only)
+            )
+            new_indices = match_result.device_indices
+            new_last_node = match_result.last_device_node
         new_prefix_len = result.prefix_len
         assert (
             protected_len <= len(new_indices) + self.page_size - 1
@@ -992,10 +1012,11 @@ class UnifiedRadixCache(BasePrefixCache):
         assert new_prefix_len <= len(
             new_indices
         ), f"{new_prefix_len=}, {len(new_indices)=}"
-        self.req_to_token_pool.write(
-            (req.req_pool_idx, slice(protected_len, len(new_indices))),
-            new_indices[protected_len:],
-        )
+        if len(new_indices) > protected_len:
+            self.req_to_token_pool.write(
+                (req.req_pool_idx, slice(protected_len, len(new_indices))),
+                new_indices[protected_len:],
+            )
 
         self._dec_req_lock(req)
         # Opt-in: leave the matched-prefix mamba evictable during decode (it is
@@ -2694,6 +2715,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self._last_synced_retract_ready_counts = (0, 0)
         return counts
 
+    def pop_synced_free_req_slots(self) -> Optional[int]:
+        """Return and clear the collective minimum free req_to_token_pool slots."""
+        slots = getattr(self, "_last_synced_free_req_slots", None)
+        self._last_synced_free_req_slots = None
+        return slots
+
     def _sync_hicache_ready_counts(
         self,
     ) -> tuple[int, int, int, int, tuple[int, ...], tuple[PoolName, ...]]:
@@ -2730,6 +2757,14 @@ class UnifiedRadixCache(BasePrefixCache):
                 else ()
             )
 
+        req_pool = getattr(self, "req_to_token_pool", None)
+        include_free_req_slots = req_pool is not None and callable(
+            getattr(req_pool, "available_size", None)
+        )
+        extra_free_req_slots = (
+            (int(req_pool.available_size()),) if include_free_req_slots else ()
+        )
+
         ready_counts = torch.tensor(
             [
                 write_acks,
@@ -2737,6 +2772,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 retract_d2h_acks,
                 retract_h2d_acks,
                 *storage_queue_sizes,
+                *extra_free_req_slots,
             ],
             dtype=torch.int,
             device="cpu",
@@ -2757,12 +2793,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
 
         count_values = list(map(int, ready_counts.tolist()))
+        if include_free_req_slots:
+            self._last_synced_free_req_slots = count_values[-1]
+            storage_counts = tuple(count_values[4:-1])
+        else:
+            self._last_synced_free_req_slots = None
+            storage_counts = tuple(count_values[4:])
         return (
             count_values[0],
             count_values[1],
             count_values[2],
             count_values[3],
-            tuple(count_values[4:]),
+            storage_counts,
             extra_pool_names,
         )
 
@@ -2901,6 +2943,7 @@ class UnifiedRadixCache(BasePrefixCache):
         self._drain_async_work()
 
         if self.pp_size != 1:
+            self._last_synced_free_req_slots = None
             self.writing_check()
             self.loading_check()
             if self.cache_controller is not None:

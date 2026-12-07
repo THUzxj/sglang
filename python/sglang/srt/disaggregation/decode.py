@@ -399,6 +399,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.pending_retract_d2h: Dict[str, _PendingRetractD2H] = {}
         self.pending_retract_h2d: Dict[str, _PendingRetractH2D] = {}
         self.pending_compact_resumes: Dict[str, DecodeRequest] = {}
+        self._synced_free_req_slots: Optional[int] = None
         self.pending_reqs: List[DecodeRequest] = []
         self._ensure_retry_count: Dict[str, int] = {}
         self._max_ensure_retries: int = 15  # scheduling cycles
@@ -797,7 +798,47 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.tree_cache._all_reduce_attn_groups(value, torch.distributed.ReduceOp.MIN)
         return int(value.item())
 
+    def can_piggyback_free_req_slots(self) -> bool:
+        """True when reducing across self.gloo_group covers all attention ranks."""
+        if (
+            getattr(self, "pp_size", 1) != 1
+            or getattr(self, "gloo_group", None) is None
+        ):
+            return False
+        req_pool = getattr(self, "req_to_token_pool", None)
+        if req_pool is None or not callable(getattr(req_pool, "available_size", None)):
+            return False
+        tree_cache = getattr(self, "tree_cache", None)
+        attn_cp_group = getattr(tree_cache, "attn_cp_group", None)
+        if (
+            attn_cp_group is not None
+            and torch.distributed.get_world_size(group=attn_cp_group) > 1
+        ):
+            return False
+        attn_tp_group = getattr(tree_cache, "attn_tp_group", None)
+        if (
+            attn_tp_group is not None
+            and attn_tp_group is not self.gloo_group
+            and torch.distributed.get_world_size(group=attn_tp_group) > 1
+        ):
+            return False
+        return True
+
+    def set_synced_free_req_slots(self, slots: int) -> None:
+        self._synced_free_req_slots = int(slots)
+
+    def clear_synced_free_req_slots(self) -> None:
+        self._synced_free_req_slots = None
+
+    def consume_synced_free_req_slots(self) -> Optional[int]:
+        slots = getattr(self, "_synced_free_req_slots", None)
+        self._synced_free_req_slots = None
+        return slots
+
     def compact_resume_free_req_slots(self) -> int:
+        synced = self.consume_synced_free_req_slots()
+        if synced is not None:
+            return synced
         return self._compact_resume_min_across_ranks(
             self.req_to_token_pool.available_size()
         )
@@ -1039,6 +1080,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
             if pending.compact_resume_cancelled:
                 self.release_compact_resume(pending)
+                self.clear_synced_free_req_slots()
                 self.tree_cache.dec_host_lock_refs(req.context_engineering_pause_host_lock)
                 req.context_engineering_pause_host_lock = None
                 req.context_engineering_pause_node = None
@@ -1048,6 +1090,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
             if status == HiCacheRestoreResult.FAILED:
                 self.release_compact_resume(pending)
+                self.clear_synced_free_req_slots()
                 raise RuntimeError(f"Local cache restore failed for {req.rid}")
             if not pending.compact_resume_committed:
                 self._commit_compact_restore(pending)
@@ -1300,6 +1343,9 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         cc = getattr(self.tree_cache, "cache_controller", None)
         if cc is None:
             return []
+
+        if d2h_ready_count > 0 or h2d_ready_count > 0:
+            self.clear_synced_free_req_slots()
 
         if d2h_ready_count > 0:
             d2h_by_ack = {
@@ -1804,7 +1850,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         waiting_compacts = 0
         has_paused_compacts = False
         pair_active_fn = getattr(self.scheduler, "_pair_scheduler_active", None)
-        if callable(pair_active_fn) and pair_active_fn():
+        if callable(pair_active_fn) and pair_active_fn() is True:
             configured_main_limit = getattr(
                 self.scheduler.server_args,
                 "context_engineering_main_turn_decode_max_batch_size",
@@ -2967,27 +3013,41 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         decode_req.req.time_stats.set_wait_queue_entry_time()
         return
 
-    def _poll_with_metadata_gate(self) -> List[int]:
+    def _poll_with_metadata_gate(
+        self, extra_min_values: Optional[Sequence[int]] = None
+    ):
         pollers = (
             [HiCacheRestoreGatedKVReceiver(dr) for dr in self.queue]
             if self.scheduler.enable_decode_hicache
             else [dr.kv_receiver for dr in self.queue]
         )
-        return poll_and_all_reduce(
-            pollers,
-            self.gloo_group,
+        kwargs = dict(
             decode_reqs=self.queue,
             metadata_buffers=self.metadata_buffers,
             server_args=self.scheduler.server_args,
         )
+        if extra_min_values is not None:
+            kwargs["extra_min_values"] = extra_min_values
+        return poll_and_all_reduce(
+            pollers,
+            self.gloo_group,
+            **kwargs,
+        )
 
-    def _poll_with_staging(self) -> list:
+    def _poll_with_staging(
+        self, extra_min_values: Optional[Sequence[int]] = None
+    ):
+        kwargs = dict(
+            metadata_buffers=self.metadata_buffers,
+            server_args=self.scheduler.server_args,
+        )
+        if extra_min_values is not None:
+            kwargs["extra_min_values"] = extra_min_values
         return poll_and_all_reduce_with_staging(
             self.queue,
             self.staging_handler,
             self.gloo_group,
-            metadata_buffers=self.metadata_buffers,
-            server_args=self.scheduler.server_args,
+            **kwargs,
         )
 
     def _init_staging_handler(self, kv_manager):
@@ -3018,10 +3078,29 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if not self.queue:
             return []
 
+        pair_active_fn = getattr(self.scheduler, "_pair_scheduler_active", None)
+        piggyback_free_slots = (
+            isinstance(prealloc, DecodePreallocQueue)
+            and callable(pair_active_fn)
+            and pair_active_fn() is True
+            and prealloc.can_piggyback_free_req_slots()
+        )
+        extra_min_values = (
+            (int(prealloc.req_to_token_pool.available_size()),)
+            if piggyback_free_slots
+            else None
+        )
         if self.enable_staging:
-            polls = self._poll_with_staging()
+            poll_res = self._poll_with_staging(extra_min_values=extra_min_values)
         else:
-            polls = self._poll_with_metadata_gate()
+            poll_res = self._poll_with_metadata_gate(
+                extra_min_values=extra_min_values
+            )
+        if extra_min_values is not None and isinstance(poll_res, tuple):
+            polls, reduced_extras = poll_res
+            prealloc.set_synced_free_req_slots(reduced_extras[0])
+        else:
+            polls = poll_res
 
         transferred_reqs = []
         indices_to_remove = set()
@@ -3066,6 +3145,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     self.scheduler.hisparse_coordinator.request_finished(decode_req.req)
                 # release pre-allocated kv cache, but don't insert into the tree since it's failed
                 release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
+                if isinstance(prealloc, DecodePreallocQueue):
+                    prealloc.clear_synced_free_req_slots()
                 decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 indices_to_remove.add(i)
@@ -3092,6 +3173,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                         )
                     self._clean_hicache_prefetch_resources(decode_req)
                     release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
+                    if isinstance(prealloc, DecodePreallocQueue):
+                        prealloc.clear_synced_free_req_slots()
                     if self.scheduler.metrics_reporter.enable_metrics:
                         self.scheduler.metrics_collector.increment_transfer_failed_reqs()
                 else:
@@ -3299,10 +3382,15 @@ class SchedulerDisaggregationDecodeMixin:
             stage_start_ns = timing.record("get_new_prebuilt_batch", stage_start_ns)
         if new_prebuilt_batch:
             assert self.chunked_req is None
+            before_prebuilt_count = len(new_prebuilt_batch.reqs)
             self.batch_result_processor.process_batch_result_prebuilt(
                 new_prebuilt_batch
             )
             new_prebuilt_batch.filter_batch()
+            if len(new_prebuilt_batch.reqs) != before_prebuilt_count and hasattr(
+                self.disagg_decode_prealloc_queue, "clear_synced_free_req_slots"
+            ):
+                self.disagg_decode_prealloc_queue.clear_synced_free_req_slots()
             if not new_prebuilt_batch.is_empty():
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
@@ -3314,6 +3402,8 @@ class SchedulerDisaggregationDecodeMixin:
                 stage_start_ns = timing.record("process_prebuilt_batch", stage_start_ns)
 
         running_batch = self._resume_paused_compacts(running_batch)
+        if hasattr(self.disagg_decode_prealloc_queue, "clear_synced_free_req_slots"):
+            self.disagg_decode_prealloc_queue.clear_synced_free_req_slots()
         if timing is not None:
             stage_start_ns = timing.record("_resume_paused_compacts", stage_start_ns)
 
@@ -3453,11 +3543,18 @@ class SchedulerDisaggregationDecodeMixin:
         return new_batch
 
     def process_decode_queue(self: Scheduler):
+        prealloc = self.disagg_decode_prealloc_queue
+        if hasattr(prealloc, "clear_synced_free_req_slots"):
+            prealloc.clear_synced_free_req_slots()
         if self.enable_decode_hicache:
             self.tree_cache.check_hicache_events()
+            pop_slots = getattr(self.tree_cache, "pop_synced_free_req_slots", None)
+            if callable(pop_slots) and hasattr(prealloc, "set_synced_free_req_slots"):
+                synced_free_slots = pop_slots()
+                if synced_free_slots is not None:
+                    prealloc.set_synced_free_req_slots(synced_free_slots)
         self._advance_pending_compact_pause_backups()
 
-        prealloc = self.disagg_decode_prealloc_queue
         resumed_h2d_reqs = prealloc.advance_async_retractions()
         if resumed_h2d_reqs:
             self.waiting_queue.extend(resumed_h2d_reqs)
@@ -3474,6 +3571,10 @@ class SchedulerDisaggregationDecodeMixin:
         # Skip starting new H2D restores while D2H is still freeing GPU pages
         # under pressure, so freed pages serve the running batch first.
         if not getattr(prealloc, "pending_retract_d2h", None):
+            if prealloc.retracted_queue and hasattr(
+                prealloc, "clear_synced_free_req_slots"
+            ):
+                prealloc.clear_synced_free_req_slots()
             resumed_reqs = prealloc.resume_retracted_reqs(can_resume=can_resume)
             self.waiting_queue.extend(resumed_reqs)
         if not hasattr(self, "polling_count"):
@@ -3503,6 +3604,8 @@ class SchedulerDisaggregationDecodeMixin:
         )
         if poll_due and not has_retract_pressure:
             req_conns, _ = prealloc.pop_preallocated()
+            if req_conns and hasattr(prealloc, "clear_synced_free_req_slots"):
+                prealloc.clear_synced_free_req_slots()
             self.disagg_decode_transfer_queue.extend(req_conns)
 
         if poll_due or prealloc.pending_compact_resumes:

@@ -11,6 +11,7 @@ from typing import (
     List,
     Literal,
     Optional,
+    Sequence,
     Tuple,
     Type,
     overload,
@@ -164,6 +165,7 @@ def poll_and_all_reduce(
     decode_reqs=None,
     metadata_buffers: Optional[MetadataBuffers] = None,
     server_args: Optional[ServerArgs] = None,
+    extra_min_values: Optional[Sequence[int]] = None,
 ):
     # at a certain prob, the poll is failed to simulate failure
     polls = _poll_with_failure_injection(pollers)
@@ -175,6 +177,15 @@ def poll_and_all_reduce(
         and server_args is not None
     ):
         _apply_metadata_gate(polls, decode_reqs, metadata_buffers, server_args)
+    if extra_min_values is not None:
+        extra_list = [int(v) for v in extra_min_values]
+        tensor_to_reduce = torch.tensor(
+            polls + extra_list, dtype=torch.int32, device="cpu"
+        )
+        dist.all_reduce(tensor_to_reduce, op=dist.ReduceOp.MIN, group=gloo_group)
+        reduced = tensor_to_reduce.tolist()
+        num_polls = len(polls)
+        return reduced[:num_polls], reduced[num_polls:]
     tensor_to_reduce = torch.tensor(polls, dtype=torch.uint8, device="cpu")
     dist.all_reduce(tensor_to_reduce, op=dist.ReduceOp.MIN, group=gloo_group)
     return tensor_to_reduce.tolist()
@@ -206,6 +217,7 @@ def poll_and_all_reduce_with_staging(
     gloo_group: dist.ProcessGroup,
     metadata_buffers: Optional[MetadataBuffers] = None,
     server_args: Optional[ServerArgs] = None,
+    extra_min_values: Optional[Sequence[int]] = None,
 ):
     """Staging-aware polling: advance scatter, demote incomplete transfers, all_reduce."""
     for decode_req in decode_reqs:
@@ -226,6 +238,15 @@ def poll_and_all_reduce_with_staging(
     # Apply metadata gate on the decode requests to downgrade Success → Transferring for requests whose metadata hasn't landed.
     if metadata_buffers is not None and server_args is not None:
         _apply_metadata_gate(raw_polls, decode_reqs, metadata_buffers, server_args)
+    if extra_min_values is not None:
+        extra_list = [int(v) for v in extra_min_values]
+        poll_tensor = torch.tensor(
+            raw_polls + extra_list, dtype=torch.int32, device="cpu"
+        )
+        dist.all_reduce(poll_tensor, op=dist.ReduceOp.MIN, group=gloo_group)
+        reduced = poll_tensor.tolist()
+        num_polls = len(raw_polls)
+        return reduced[:num_polls], reduced[num_polls:]
     poll_tensor = torch.tensor(raw_polls, dtype=torch.uint8, device="cpu")
     dist.all_reduce(poll_tensor, op=dist.ReduceOp.MIN, group=gloo_group)
     return poll_tensor.tolist()

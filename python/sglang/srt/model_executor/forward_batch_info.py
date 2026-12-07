@@ -1159,8 +1159,24 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     def _compute_mrope_positions(self, model_runner: ModelRunner, batch: ScheduleBatch):
         # batch_size * [3 * seq_len]
         batch_size = self.seq_lens_cpu.shape[0]
-        mrope_positions_list = [[]] * batch_size
         rl_on_policy_target = get_exec().deterministic.rl_on_policy_target
+        if self.forward_mode.is_decode() and batch_size > 0:
+            mm_inputs = batch.multimodal_inputs
+            if (
+                rl_on_policy_target is not None
+                or mm_inputs is None
+                or all(mm_input is None for mm_input in mm_inputs)
+            ):
+                pos_1d = self.seq_lens_cpu.to(dtype=torch.int64) - 1
+                self.mrope_positions = (
+                    pos_1d.unsqueeze(0)
+                    .expand(3, -1)
+                    .contiguous()
+                    .to(device=model_runner.device, non_blocking=True)
+                )
+                return
+
+        mrope_positions_list = [[]] * batch_size
         for batch_idx in range(batch_size):
             mm_input = batch.multimodal_inputs[batch_idx]
             if self.forward_mode.is_decode():

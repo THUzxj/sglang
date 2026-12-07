@@ -3072,6 +3072,8 @@ class Scheduler(
                 if req.rid in pending and prealloc.compact_resume_ready(req):
                     if not can_resume_compact_req(req, resume_context=resume_context):
                         prealloc.release_compact_resume(pending[req.rid])
+                        if hasattr(prealloc, "clear_synced_free_req_slots"):
+                            prealloc.clear_synced_free_req_slots()
 
         available_batch_slots = max(
             0, self.max_running_requests - len(running_batch.reqs)

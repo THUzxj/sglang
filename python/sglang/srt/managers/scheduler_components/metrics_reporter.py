@@ -1133,19 +1133,29 @@ class SchedulerMetricsReporter:
         if self.scheduler.disaggregation_mode == DisaggregationMode.DECODE:
             prealloc_queue = self.scheduler.disagg_decode_prealloc_queue.queue
             transfer_queue = self.scheduler.disagg_decode_transfer_queue.queue
-            prealloc_context_stats = batch_context_engineering_stats(
-                decode_req.req for decode_req in prealloc_queue
-            )
-            transfer_context_stats = batch_context_engineering_stats(
-                decode_req.req for decode_req in transfer_queue
-            )
+            prealloc_main = 0
+            prealloc_compact = 0
+            for decode_req in prealloc_queue:
+                kind = getattr(decode_req.req, "context_engineering_kind", None)
+                if kind == "main":
+                    prealloc_main += 1
+                elif kind == "compact":
+                    prealloc_compact += 1
+            transfer_main = 0
+            transfer_compact = 0
+            for decode_req in transfer_queue:
+                kind = getattr(decode_req.req, "context_engineering_kind", None)
+                if kind == "main":
+                    transfer_main += 1
+                elif kind == "compact":
+                    transfer_compact += 1
             msg += f"pre-allocated usage: {self.scheduler.disagg_decode_prealloc_queue.num_tokens_pre_allocated / self.scheduler.max_total_num_tokens:.2f}, "
             msg += f"#prealloc-req: {len(prealloc_queue)}, "
-            msg += f"#prealloc-main: {prealloc_context_stats['main']}, "
-            msg += f"#prealloc-compact: {prealloc_context_stats['compact']}, "
+            msg += f"#prealloc-main: {prealloc_main}, "
+            msg += f"#prealloc-compact: {prealloc_compact}, "
             msg += f"#transfer-req: {len(transfer_queue)}, "
-            msg += f"#transfer-main: {transfer_context_stats['main']}, "
-            msg += f"#transfer-compact: {transfer_context_stats['compact']}, "
+            msg += f"#transfer-main: {transfer_main}, "
+            msg += f"#transfer-compact: {transfer_compact}, "
             msg += f"#free-req-slots: {self.scheduler.req_to_token_pool.available_size()}, "
             msg += f"#retracted-req: {len(self.scheduler.disagg_decode_prealloc_queue.retracted_queue)}, "
 

@@ -318,6 +318,13 @@ class UnifiedTreeCoreInterface(KVCacheEventMixin, ABC):
         """Concatenate FULL device values from from_node up to (exclusive) until_node."""
         ...
 
+    def collect_full_kv_indices_to_node(
+        self, node_id: NodeId
+    ) -> Optional[tuple[torch.Tensor, NodeId]]:
+        """Collect FULL device KV indices from root to ``node_id`` if the path is
+        device-resident, or return ``None`` to fall back to ``match_prefix``."""
+        return None
+
     @abstractmethod
     def begin_insert(self, params: InsertParams) -> InsertStepResult:
         """Start the (single-flight) insert, running to its first barrier or completion."""

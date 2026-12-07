@@ -839,6 +839,43 @@ class UnifiedTreeCore(UnifiedTreeCoreInterface):
         prefix_chunks.reverse()
         return torch.cat(prefix_chunks)
 
+    def collect_full_kv_indices_to_node(
+        self, node_id: NodeId
+    ) -> Optional[tuple[torch.Tensor, NodeId]]:
+        """Collect FULL device KV indices along the path from root to ``node_id``.
+
+        Returns ``(device_indices, node_id)`` when ``node_id`` and every
+        non-root ancestor are still resident in ``_node_arena`` and hold FULL
+        device values; otherwise returns ``None`` so callers can fall back to
+        ``match_prefix()``.
+        """
+        node = self._node_arena.get(node_id)
+        if node is None:
+            return None
+        path_nodes: list[UnifiedTreeNode] = []
+        chunks: list[torch.Tensor] = []
+        cur: Optional[UnifiedTreeNode] = node
+        while cur is not None and cur is not self.root_node:
+            if cur.evicted:
+                return None
+            value = cur.component_data[BASE_COMPONENT_TYPE].value
+            if value is None:
+                return None
+            path_nodes.append(cur)
+            chunks.append(value)
+            cur = cur.parent
+        if cur is not self.root_node:
+            return None
+        cur_time = get_and_increase_time_counter()
+        for path_node in path_nodes:
+            path_node.last_access_time = cur_time
+            cur_time -= 0.00001
+        self.root_node.last_access_time = cur_time
+        if not chunks:
+            return self._empty_match_result.device_indices, node_id
+        chunks.reverse()
+        return torch.cat(chunks), node_id
+
     def _touch_node(self, node: UnifiedTreeNode):
         node.last_access_time = get_and_increase_time_counter()
         if node != self.root_node:

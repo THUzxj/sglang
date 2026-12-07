@@ -733,3 +733,270 @@ def test_pop_preallocated_reserves_req_slots_for_resumable_paused_compacts():
     # Excess main was skipped (continue), while queued compact reached _pre_alloc!
     assert queue._pre_alloc.call_count == 1
     assert queue._pre_alloc.call_args.args[0] is queued_compact.req
+
+
+def test_compute_mrope_positions_vectorized_pure_text_decode(monkeypatch):
+    import sglang.srt.model_executor.forward_batch_info as fbi_module
+    from sglang.srt.model_executor.forward_batch_info import ForwardBatch, ForwardMode
+
+    monkeypatch.setattr(
+        fbi_module,
+        "get_exec",
+        lambda: SimpleNamespace(deterministic=SimpleNamespace(rl_on_policy_target=None)),
+    )
+
+    model_runner = SimpleNamespace(device="cpu")
+    for bs in (1, 16, 64):
+        seq_lens = torch.arange(10, 10 + bs, dtype=torch.int32)
+        fb = ForwardBatch.__new__(ForwardBatch)
+        fb.forward_mode = ForwardMode.DECODE
+        fb.seq_lens = seq_lens
+        fb.seq_lens_cpu = seq_lens.clone()
+        fb.mrope_positions = None
+        batch = SimpleNamespace(
+            multimodal_inputs=[None] * bs,
+            reqs=[SimpleNamespace(rl_on_policy_target=None) for _ in range(bs)],
+        )
+        fb._compute_mrope_positions(model_runner, batch)
+        expected = (seq_lens.to(torch.int64) - 1).unsqueeze(0).expand(3, bs)
+        assert fb.mrope_positions.shape == (3, bs)
+        assert fb.mrope_positions.dtype == torch.int64
+        assert torch.equal(fb.mrope_positions, expected)
+
+    # Multimodal input must still take the per-request fallback path.
+    fb_mm = ForwardBatch.__new__(ForwardBatch)
+    fb_mm.forward_mode = ForwardMode.DECODE
+    fb_mm.seq_lens = torch.tensor([12], dtype=torch.int32)
+    fb_mm.seq_lens_cpu = torch.tensor([12], dtype=torch.int32)
+    fb_mm.mrope_positions = None
+    batch_mm = SimpleNamespace(
+        multimodal_inputs=[
+            SimpleNamespace(
+                mrope_positions=None,
+                mrope_position_delta=torch.tensor(5, dtype=torch.int64),
+                mrope_position_delta_repeated_cache=None,
+            )
+        ],
+        reqs=[SimpleNamespace(rl_on_policy_target=None)],
+    )
+    fb_mm._compute_mrope_positions(model_runner, batch_mm)
+    expected_mm = torch.full((3, 1), 16, dtype=torch.int64)
+    assert torch.equal(fb_mm.mrope_positions, expected_mm)
+
+
+def test_unified_radix_cache_unfinished_req_skips_redundant_match_prefix(monkeypatch):
+    from sglang.srt.mem_cache.base_prefix_cache import MatchPrefixParams
+    from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+    from sglang.srt.mem_cache.radix_cache import RadixKey
+    from sglang.srt.mem_cache.unified_cache.components import (
+        BASE_COMPONENT_TYPE,
+        ComponentType,
+    )
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    req_to_token = torch.zeros((4, 32), dtype=torch.int64)
+    req_to_token[0, :16] = torch.arange(100, 116, dtype=torch.int64)
+    write_calls = []
+
+    class FakeReqPool:
+        def __init__(self):
+            self.req_to_token = req_to_token
+
+        def write(self, indices, values):
+            write_calls.append((indices, values.clone()))
+            self.req_to_token[indices] = values
+
+    class FakeAllocator:
+        def __init__(self):
+            self.device = torch.device("cpu")
+            self.freed = []
+
+        def free(self, indices):
+            self.freed.append(indices)
+
+    req_pool = FakeReqPool()
+    allocator = FakeAllocator()
+    params = CacheInitParams(
+        disable=False,
+        req_to_token_pool=req_pool,
+        token_to_kv_pool_allocator=allocator,
+        page_size=4,
+        tree_components=(ComponentType.FULL,),
+    )
+    cache = UnifiedRadixCache(params)
+
+    # First cache_unfinished_req: full_kv_only=True should skip match_prefix.
+    match_spy = MagicMock(side_effect=cache.match_prefix)
+    monkeypatch.setattr(cache, "match_prefix", match_spy)
+
+    tokens = list(range(1, 17))
+    req = SimpleNamespace(
+        rid="req-1",
+        req_pool_idx=0,
+        fill_ids=tokens,
+        get_fill_ids=lambda: tokens,
+        extra_key=None,
+        prefix_indices=torch.empty((0,), dtype=torch.int64),
+        last_node=cache.tree_core.root_node.id,
+        radix_lock_node=None,
+        radix_lock_prefix_len=None,
+        cache_protected_len=0,
+        swa_uuid_for_lock=None,
+        skip_lock_node_ids=None,
+        swa_prefix_lock_released=False,
+        priority=0,
+        session=None,
+        kv_committed_len=None,
+    )
+    cache.cache_unfinished_req(req, full_kv_only=True)
+    match_spy.assert_not_called()
+    assert torch.equal(req.prefix_indices, torch.arange(100, 116, dtype=torch.int64))
+    assert req.cache_protected_len == 16
+    assert len(write_calls) == 1
+
+    # Second call with same protected_len==16 skips req_to_token_pool.write too.
+    write_calls.clear()
+    cache.cache_unfinished_req(req, full_kv_only=True)
+    match_spy.assert_not_called()
+    assert len(write_calls) == 0
+
+    # Evicting the node makes collect_full_kv_indices_to_node return None.
+    leaf_node = cache.tree_core.node_by_id(req.last_node)
+    leaf_node.component_data[BASE_COMPONENT_TYPE].value = None
+    assert cache.tree_core.collect_full_kv_indices_to_node(req.last_node) is None
+
+    # Restoring via fresh match_prefix check works after fallback.
+    leaf_node.component_data[BASE_COMPONENT_TYPE].value = torch.arange(
+        100, 116, dtype=torch.int64
+    )
+    ref = UnifiedRadixCache.match_prefix(
+        cache,
+        MatchPrefixParams(
+            key=RadixKey(list(range(1, 17)), None),
+            match_full_kv_only=True,
+        ),
+    )
+    collected = cache.tree_core.collect_full_kv_indices_to_node(req.last_node)
+    assert collected is not None
+    assert torch.equal(collected[0], ref.device_indices)
+    assert collected[1] == ref.last_device_node
+
+
+def test_pop_transferred_piggybacks_free_req_slots_and_skips_resume_all_reduce(
+    monkeypatch,
+):
+    from sglang.srt.disaggregation.base import KVPoll
+    from sglang.srt.disaggregation.decode_hicache_mixin import HiCacheRestoreResult
+
+    prealloc = decode_module.DecodePreallocQueue.__new__(
+        decode_module.DecodePreallocQueue
+    )
+    prealloc.pp_size = 1
+    prealloc.gloo_group = object()
+    prealloc.req_to_token_pool = SimpleNamespace(available_size=lambda: 3)
+    prealloc.tree_cache = SimpleNamespace(
+        attn_cp_group=None,
+        attn_tp_group=prealloc.gloo_group,
+    )
+    prealloc._synced_free_req_slots = None
+    prealloc.pending_compact_resumes = {}
+    prealloc._compact_resume_min_across_ranks = MagicMock(return_value=3)
+
+    tqueue = decode_module.DecodeTransferQueue.__new__(
+        decode_module.DecodeTransferQueue
+    )
+    decode_req = SimpleNamespace(
+        req=SimpleNamespace(rid="r1"),
+        kv_receiver=SimpleNamespace(poll=lambda: KVPoll.Transferring),
+        hicache_restore_status=HiCacheRestoreResult.READY,
+        hicache_load_ack=None,
+    )
+    tqueue.queue = [decode_req]
+    tqueue.enable_staging = False
+    tqueue.gloo_group = prealloc.gloo_group
+    tqueue.metadata_buffers = None
+    tqueue.scheduler = SimpleNamespace(
+        disagg_decode_prealloc_queue=prealloc,
+        enable_decode_hicache=False,
+        server_args=SimpleNamespace(),
+        _pair_scheduler_active=lambda: True,
+    )
+
+    seen_extra = []
+
+    def fake_poll_and_all_reduce(
+        pollers,
+        gloo_group,
+        decode_reqs=None,
+        metadata_buffers=None,
+        server_args=None,
+        extra_min_values=None,
+    ):
+        seen_extra.append(extra_min_values)
+        # Simulate peer rank having 0 free req slots: min(3, 0) == 0.
+        return [KVPoll.Transferring], [min(extra_min_values[0], 0)]
+
+    monkeypatch.setattr(decode_module, "poll_and_all_reduce", fake_poll_and_all_reduce)
+
+    assert tqueue.pop_transferred() == []
+    assert seen_extra == [(3,)]
+    assert prealloc.compact_resume_free_req_slots() == 0
+    prealloc._compact_resume_min_across_ranks.assert_not_called()
+
+    # Once consumed, a subsequent call falls back to the explicit collective.
+    assert prealloc.compact_resume_free_req_slots() == 3
+    prealloc._compact_resume_min_across_ranks.assert_called_once_with(3)
+
+
+def test_sync_hicache_ready_counts_piggybacks_free_req_slots_and_invalidates_on_retract():
+    from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+    cache = UnifiedRadixCache.__new__(UnifiedRadixCache)
+    cache.pp_size = 1
+    cache.tree_core = SimpleNamespace(enable_storage=False)
+    cache.enable_storage_metrics = False
+    cache.storage_metrics_collector = None
+    cache.req_to_token_pool = SimpleNamespace(available_size=lambda: 5)
+    cache.cache_controller = SimpleNamespace(
+        ack_write_queue=[],
+        ack_load_queue=[],
+        ack_retract_d2h_queue=[],
+        ack_retract_h2d_queue=[],
+    )
+    seen_tensors = []
+
+    def fake_all_reduce(tensor, op):
+        seen_tensors.append(tensor.tolist())
+        # Peer rank has only 1 free req slot.
+        tensor[-1] = min(int(tensor[-1].item()), 1)
+
+    cache._all_reduce = fake_all_reduce
+    cache._drain_async_work = lambda: None
+    cache.writing_check = MagicMock()
+    cache.loading_check = MagicMock()
+
+    cache.check_hicache_events()
+    assert seen_tensors == [[0, 0, 0, 0, 5]]
+    synced_slots = cache.pop_synced_free_req_slots()
+    assert synced_slots == 1
+    assert cache.pop_synced_free_req_slots() is None
+
+    # Passing synced slots to prealloc avoids collective until invalidated by retract ACK.
+    prealloc = decode_module.DecodePreallocQueue.__new__(
+        decode_module.DecodePreallocQueue
+    )
+    prealloc.req_to_token_pool = SimpleNamespace(available_size=lambda: 5)
+    prealloc.tree_cache = SimpleNamespace(
+        cache_controller=SimpleNamespace(
+            ack_retract_d2h_queue=[],
+            ack_retract_h2d_queue=[],
+        )
+    )
+    prealloc._synced_free_req_slots = None
+    prealloc._compact_resume_min_across_ranks = MagicMock(return_value=4)
+    prealloc.set_synced_free_req_slots(synced_slots)
+
+    # Retract D2H ready > 0 invalidates cached pre-retract slots.
+    prealloc.advance_async_retractions(d2h_ready_count=1, h2d_ready_count=0)
+    assert prealloc.compact_resume_free_req_slots() == 4
+    prealloc._compact_resume_min_across_ranks.assert_called_once_with(5)
