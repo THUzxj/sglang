@@ -486,3 +486,250 @@ def test_local_cache_resume_preserves_radix_ownership(monkeypatch, shortfall):
     assert req.is_context_engineering_cache_paused is False
     tree_cache.dec_host_lock_refs.assert_called_once_with(host_lock)
     mamba_pool.copy_from.assert_called_once()
+
+
+def test_resume_paused_compacts_skips_collective_when_all_mains_already_paired(
+    monkeypatch,
+):
+    scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.disaggregation_mode = scheduler_module.DisaggregationMode.DECODE
+    scheduler.max_running_requests = 4
+    scheduler.waiting_queue = []
+    scheduler.metrics_reporter = MagicMock()
+    scheduler.server_args = SimpleNamespace(
+        enable_pair_scheduler=True,
+        context_engineering_compact_pause_mode="radix_evictable",
+        context_engineering_compact_decode_max_batch_size=2,
+        context_engineering_decode_attention_token_budget=None,
+        context_engineering_compact_attention_cost_ratio=1.0,
+    )
+    select_spy = MagicMock()
+    monkeypatch.setattr(scheduler_module, "select_decode_keep_indices", select_spy)
+
+    main_a = SimpleNamespace(
+        rid="main-a",
+        context_engineering_kind="main",
+        context_engineering_pair_key="a",
+    )
+    compact_a_running = SimpleNamespace(
+        rid="compact-a-running",
+        context_engineering_kind="compact",
+        context_engineering_pair_key="a",
+    )
+    compact_a_paused = SimpleNamespace(
+        rid="compact-a-paused",
+        context_engineering_kind="compact",
+        context_engineering_pair_key="a",
+        req_pool_idx=None,
+        is_context_engineering_paused=True,
+        is_context_engineering_cache_paused=True,
+        context_engineering_pause_node=1,
+        context_engineering_pause_committed_len=16,
+    )
+    scheduler.paused_compact_queue = [compact_a_paused]
+    queue = decode_module.DecodePreallocQueue.__new__(decode_module.DecodePreallocQueue)
+    queue.pending_compact_resumes = {}
+    queue.compact_resume_free_req_slots = MagicMock(return_value=1)
+    queue.restore_cache_paused_req = MagicMock()
+    scheduler.disagg_decode_prealloc_queue = queue
+
+    batch = MagicMock()
+    batch.reqs = [main_a, compact_a_running]
+
+    assert scheduler._resume_paused_compacts(batch) is batch
+    queue.compact_resume_free_req_slots.assert_not_called()
+    queue.restore_cache_paused_req.assert_not_called()
+    select_spy.assert_not_called()
+
+
+def test_resume_paused_compacts_skips_selection_when_free_slots_zero(monkeypatch):
+    scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.disaggregation_mode = scheduler_module.DisaggregationMode.DECODE
+    scheduler.max_running_requests = 4
+    scheduler.waiting_queue = []
+    scheduler.metrics_reporter = MagicMock()
+    scheduler.server_args = SimpleNamespace(
+        enable_pair_scheduler=True,
+        context_engineering_compact_pause_mode="radix_evictable",
+        context_engineering_compact_decode_max_batch_size=2,
+        context_engineering_decode_attention_token_budget=1024,
+        context_engineering_compact_attention_cost_ratio=1.0,
+    )
+    select_spy = MagicMock()
+    monkeypatch.setattr(scheduler_module, "select_decode_keep_indices", select_spy)
+
+    main_a = SimpleNamespace(
+        rid="main-a",
+        context_engineering_kind="main",
+        context_engineering_pair_key="a",
+    )
+    compact_a_paused = SimpleNamespace(
+        rid="compact-a-paused",
+        context_engineering_kind="compact",
+        context_engineering_pair_key="a",
+        req_pool_idx=None,
+        is_context_engineering_paused=True,
+        is_context_engineering_cache_paused=True,
+        context_engineering_pause_node=1,
+        context_engineering_pause_committed_len=16,
+    )
+    scheduler.paused_compact_queue = [compact_a_paused]
+    queue = decode_module.DecodePreallocQueue.__new__(decode_module.DecodePreallocQueue)
+    queue.pending_compact_resumes = {}
+    queue.compact_resume_free_req_slots = MagicMock(return_value=0)
+    queue.restore_cache_paused_req = MagicMock()
+    scheduler.disagg_decode_prealloc_queue = queue
+
+    batch = MagicMock()
+    batch.reqs = [main_a]
+
+    assert scheduler._resume_paused_compacts(batch) is batch
+    queue.compact_resume_free_req_slots.assert_called_once()
+    select_spy.assert_not_called()
+    queue.restore_cache_paused_req.assert_not_called()
+
+
+def test_retract_compact_decode_over_budget_caches_clean_batch_without_attention_budget(
+    monkeypatch,
+):
+    scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.waiting_queue = []
+    scheduler.metrics_reporter = MagicMock()
+    scheduler.server_args = SimpleNamespace(
+        enable_pair_scheduler=True,
+        context_engineering_compact_decode_max_batch_size=2,
+        context_engineering_decode_attention_token_budget=None,
+        context_engineering_compact_attention_cost_ratio=1.0,
+    )
+    monkeypatch.setattr(scheduler, "_pair_scheduler_active", lambda reqs=None: True)
+    real_select = scheduler_module.select_decode_keep_indices
+    select_spy = MagicMock(side_effect=real_select)
+    monkeypatch.setattr(scheduler_module, "select_decode_keep_indices", select_spy)
+
+    main_a = SimpleNamespace(
+        rid="main-a",
+        context_engineering_kind="main",
+        context_engineering_pair_key="a",
+    )
+    compact_a = SimpleNamespace(
+        rid="compact-a",
+        context_engineering_kind="compact",
+        context_engineering_pair_key="a",
+    )
+    batch = SimpleNamespace(reqs=[main_a, compact_a])
+
+    assert scheduler._retract_compact_decode_over_budget(batch) == []
+    assert select_spy.call_count == 1
+
+    # Unchanged clean batch hits cache and skips select_decode_keep_indices.
+    assert scheduler._retract_compact_decode_over_budget(batch) == []
+    assert select_spy.call_count == 1
+
+    # Bumping pair metadata version invalidates the cache.
+    scheduler._pair_metadata_version = 1
+    assert scheduler._retract_compact_decode_over_budget(batch) == []
+    assert select_spy.call_count == 2
+
+
+def test_pop_preallocated_reserves_req_slots_for_resumable_paused_compacts():
+    queue = decode_module.DecodePreallocQueue.__new__(decode_module.DecodePreallocQueue)
+    queue.pp_size = 1
+    queue.pending_compact_resumes = {}
+    queue.pending_reqs = []
+    queue.num_reserved_decode_tokens = 0
+    queue.transfer_backend = None
+    queue._resolve_pending_reqs = MagicMock()
+    queue._update_handshake_waiters = MagicMock()
+    queue._uses_swa_tail_prealloc = MagicMock(return_value=False)
+    queue._allocatable_token_budgets = MagicMock(return_value=10**9)
+    queue._hicache_pending_restore_tokens = MagicMock(return_value=0)
+    queue._rebootstrap_prefill_len = MagicMock(return_value=16)
+    queue._pre_alloc_fill_len = MagicMock(return_value=16)
+    queue._pre_alloc = MagicMock(return_value=None)  # Stops right after reaching pre_alloc
+
+    # max_running=4, main_turn_limit=2 -> compact_slot_budget=2.
+    # Currently 2 mains running, 1 paused compact matches main-0, 1 free req slot left.
+    running_mains = [
+        SimpleNamespace(
+            rid="main-0",
+            context_engineering_kind="main",
+            context_engineering_pair_key="p0",
+            origin_input_ids=[1] * 16,
+            output_ids=[],
+        ),
+        SimpleNamespace(
+            rid="main-1",
+            context_engineering_kind="main",
+            context_engineering_pair_key="p1",
+            origin_input_ids=[1] * 16,
+            output_ids=[],
+        ),
+    ]
+    paused_compact = SimpleNamespace(
+        rid="paused-compact-0",
+        context_engineering_kind="compact",
+        context_engineering_pair_key="p0",
+    )
+    excess_main = decode_module.DecodeRequest(
+        req=SimpleNamespace(
+            rid="main-excess",
+            context_engineering_kind="main",
+            context_engineering_pair_key="p2",
+            finished_reason=None,
+            sampling_params=SimpleNamespace(max_new_tokens=16),
+            origin_input_ids=[1] * 16,
+            output_ids=[],
+            kv=None,
+            kv_committed_len=0,
+        ),
+        kv_receiver=None,
+        waiting_for_input=True,
+    )
+    queued_compact = decode_module.DecodeRequest(
+        req=SimpleNamespace(
+            rid="compact-queued",
+            context_engineering_kind="compact",
+            context_engineering_pair_key="p1",
+            finished_reason=None,
+            sampling_params=SimpleNamespace(max_new_tokens=16),
+            origin_input_ids=[1] * 16,
+            output_ids=[],
+            kv=None,
+            kv_committed_len=0,
+        ),
+        kv_receiver=None,
+        waiting_for_input=True,
+    )
+
+    queue.queue = [excess_main, queued_compact]
+    queue.transfer_queue = SimpleNamespace(queue=[])
+    queue.req_to_token_pool = SimpleNamespace(
+        size=4,
+        available_size=lambda: 1,
+        free=MagicMock(),
+    )
+    queue.req_to_metadata_buffer_idx_allocator = SimpleNamespace(
+        available_size=lambda: 10
+    )
+    queue.token_to_kv_pool_allocator = SimpleNamespace(page_size=16)
+    queue.scheduler = SimpleNamespace(
+        _pair_scheduler_active=lambda: True,
+        max_running_requests=4,
+        enable_priority_scheduling=False,
+        enable_hisparse=False,
+        enable_decode_hicache=False,
+        running_batch=SimpleNamespace(reqs=running_mains),
+        waiting_queue=[],
+        paused_compact_queue=[paused_compact],
+        server_args=SimpleNamespace(
+            disaggregation_decode_enable_radix_cache=False,
+            context_engineering_main_turn_decode_max_batch_size=2,
+            context_engineering_compact_decode_max_batch_size=2,
+        ),
+    )
+
+    queue.pop_preallocated()
+
+    # Excess main was skipped (continue), while queued compact reached _pre_alloc!
+    assert queue._pre_alloc.call_count == 1
+    assert queue._pre_alloc.call_args.args[0] is queued_compact.req

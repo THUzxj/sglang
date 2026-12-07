@@ -71,7 +71,10 @@ from sglang.srt.managers.schedule_batch import (
 )
 from sglang.srt.managers.schedule_policy import match_prefix_for_req
 from sglang.srt.managers.pair_scheduler import (
+    allow_compact_drain,
     context_engineering_pair_key,
+    is_context_engineering_compact,
+    is_context_engineering_main,
     select_prebuilt_admission_indices,
 )
 from sglang.srt.managers.utils import GenerationBatchResult
@@ -1789,6 +1792,97 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 - len(self.transfer_queue.queue),
             )
 
+        # Under pair scheduling, prevent excess main-turn preallocations beyond
+        # main_turn_decode_max_batch_size from exhausting req_to_token_pool slots
+        # needed by paused or queued compact requests.
+        pair_main_prealloc_gating = False
+        main_turn_limit = 0
+        main_prealloc_cap = 0
+        inflight_main = 0
+        inflight_compact = 0
+        compact_slot_budget = 0
+        waiting_compacts = 0
+        has_paused_compacts = False
+        pair_active_fn = getattr(self.scheduler, "_pair_scheduler_active", None)
+        if callable(pair_active_fn) and pair_active_fn():
+            configured_main_limit = getattr(
+                self.scheduler.server_args,
+                "context_engineering_main_turn_decode_max_batch_size",
+                None,
+            )
+            max_running = int(getattr(self.scheduler, "max_running_requests", 0) or 0)
+            if configured_main_limit and max_running > configured_main_limit:
+                compact_slot_budget = max_running - configured_main_limit
+                max_compact_bs = getattr(
+                    self.scheduler.server_args,
+                    "context_engineering_compact_decode_max_batch_size",
+                    None,
+                )
+                if max_compact_bs:
+                    compact_slot_budget = min(compact_slot_budget, max_compact_bs)
+                if compact_slot_budget > 0:
+                    pair_main_prealloc_gating = True
+                    main_turn_limit = int(configured_main_limit)
+                    extra_slots = max(
+                        0, self.req_to_token_pool.size - max_running
+                    )
+                    main_prealloc_cap = main_turn_limit + max(4, extra_slots)
+                    running_main_pair_keys = set()
+                    running_compact_pair_keys = set()
+                    has_running_main = False
+                    for req in self.scheduler.running_batch.reqs:
+                        if is_context_engineering_main(req):
+                            inflight_main += 1
+                            has_running_main = True
+                            pair_key = context_engineering_pair_key(req)
+                            if pair_key:
+                                running_main_pair_keys.add(pair_key)
+                        elif is_context_engineering_compact(req):
+                            inflight_compact += 1
+                            pair_key = context_engineering_pair_key(req)
+                            if pair_key:
+                                running_compact_pair_keys.add(pair_key)
+                    for dreq in self.transfer_queue.queue:
+                        if is_context_engineering_main(dreq.req):
+                            inflight_main += 1
+                        elif is_context_engineering_compact(dreq.req):
+                            inflight_compact += 1
+                    for req in self.scheduler.waiting_queue:
+                        if is_context_engineering_main(req):
+                            inflight_main += 1
+                        elif is_context_engineering_compact(req):
+                            inflight_compact += 1
+                    inflight_compact += len(self.pending_compact_resumes)
+                    paused_queue = getattr(self.scheduler, "paused_compact_queue", ())
+                    pending_rids = self.pending_compact_resumes
+                    unpaired_main_keys = (
+                        running_main_pair_keys - running_compact_pair_keys
+                    )
+                    resumable_pair_keys = set()
+                    resumable_paused = 0
+                    for req in paused_queue:
+                        if getattr(req, "rid", None) in pending_rids:
+                            continue
+                        has_paused_compacts = True
+                        pair_key = context_engineering_pair_key(req)
+                        if (
+                            pair_key
+                            and pair_key in unpaired_main_keys
+                            and pair_key not in resumable_pair_keys
+                        ):
+                            resumable_pair_keys.add(pair_key)
+                            resumable_paused += 1
+                        elif not has_running_main and allow_compact_drain(req):
+                            resumable_paused += 1
+                    queued_compacts = sum(
+                        1
+                        for idx, dreq in enumerate(self.queue)
+                        if idx not in indices_to_remove
+                        and dreq.waiting_for_input
+                        and is_context_engineering_compact(dreq.req)
+                    )
+                    waiting_compacts = resumable_paused + queued_compacts
+
         # Then, preallocate the remaining requests if possible
         for i, decode_req in enumerate(self.queue):
             if rids_to_check is not None and decode_req.req.rid not in rids_to_check:
@@ -1808,6 +1902,20 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
             if hisparse_req_budget <= 0:
                 break
+
+            if pair_main_prealloc_gating and is_context_engineering_main(
+                decode_req.req
+            ):
+                if inflight_main >= main_turn_limit:
+                    compact_headroom = max(0, compact_slot_budget - inflight_compact)
+                    reserved_compact_slots = min(compact_headroom, waiting_compacts)
+                    if (
+                        self.req_to_token_pool.available_size()
+                        <= reserved_compact_slots
+                    ) or (
+                        has_paused_compacts and inflight_main >= main_prealloc_cap
+                    ):
+                        continue
 
             # Memory estimation: don't add if the projected memory cannot be met
             # TODO: add new_token ratio
@@ -2136,6 +2244,13 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             preallocated_reqs.append(decode_req)
             indices_to_remove.add(i)
             decode_req.req.time_stats.set_decode_transfer_queue_entry_time()
+            if pair_main_prealloc_gating:
+                if is_context_engineering_main(decode_req.req):
+                    inflight_main += 1
+                elif is_context_engineering_compact(decode_req.req):
+                    inflight_compact += 1
+                    if waiting_compacts > 0:
+                        waiting_compacts -= 1
 
         self.queue = [
             entry for i, entry in enumerate(self.queue) if i not in indices_to_remove

@@ -7,33 +7,47 @@ from typing import Any, Deque, Iterable, List, NamedTuple, Optional, Tuple
 
 
 def is_context_engineering_request(req: Any) -> bool:
+    kind = getattr(req, "context_engineering_kind", None)
+    if kind is not None:
+        return kind == "main" or kind == "compact"
     method = getattr(req, "is_context_engineering_request", None)
     if callable(method):
         return bool(method())
-    return context_engineering_kind(req) in {"main", "compact"}
+    return False
 
 
 def is_context_engineering_main(req: Any) -> bool:
+    kind = getattr(req, "context_engineering_kind", None)
+    if kind is not None:
+        return kind == "main"
     method = getattr(req, "is_context_engineering_main", None)
     if callable(method):
         return bool(method())
-    return context_engineering_kind(req) == "main"
+    return False
 
 
 def is_context_engineering_compact(req: Any) -> bool:
+    kind = getattr(req, "context_engineering_kind", None)
+    if kind is not None:
+        return kind == "compact"
     method = getattr(req, "is_context_engineering_compact", None)
     if callable(method):
         return bool(method())
-    return context_engineering_kind(req) == "compact"
+    return False
 
 
 def context_engineering_kind(req: Any) -> str:
-    return str(getattr(req, "context_engineering_kind", "") or "")
+    kind = getattr(req, "context_engineering_kind", None)
+    if not kind:
+        return ""
+    return kind if type(kind) is str else str(kind)
 
 
 def context_engineering_pair_key(req: Any) -> Optional[str]:
     key = getattr(req, "context_engineering_pair_key", None)
-    return str(key) if key is not None and str(key) else None
+    if not key:
+        return None
+    return key if type(key) is str else str(key)
 
 
 def allow_compact_drain(req: Any) -> bool:
@@ -345,15 +359,32 @@ def select_decode_keep_indices(
     if not batch_reqs:
         return []
 
+    # Single-pass classification of the batch to avoid repeated scans and
+    # avoid budget_attention_tokens() overhead when attention_budget is None.
+    compact_by_pair_key: dict[str, Deque[Tuple[int, Any]]] = {}
+    non_compact_indices: List[int] = []
+    main_pair_keys_in_order: List[str] = []
+    has_compact = False
+
+    for idx, req in enumerate(batch_reqs):
+        if is_context_engineering_compact(req):
+            has_compact = True
+            pair_key = context_engineering_pair_key(req)
+            if pair_key:
+                compact_by_pair_key.setdefault(pair_key, deque()).append((idx, req))
+        else:
+            non_compact_indices.append(idx)
+            if is_context_engineering_main(req):
+                pair_key = context_engineering_pair_key(req)
+                if pair_key:
+                    main_pair_keys_in_order.append(pair_key)
+
     # Pair scheduling must remain enabled for mixed batches, but a no-compact
-    # batch has no pair to match or budget.  Avoid constructing pair maps and
-    # repeatedly accounting main attention tokens in that common case.
-    if not any(is_context_engineering_compact(req) for req in batch_reqs):
+    # batch has no pair to match or budget.
+    if not has_compact:
         return list(range(len(batch_reqs)))
 
-    if all(is_context_engineering_compact(req) for req in batch_reqs):
-        if not any(allow_compact_drain(req) for req in batch_reqs):
-            return []
+    if not non_compact_indices:
         keep_indices: List[int] = []
         used_attention_tokens = 0
         for idx, req in enumerate(batch_reqs):
@@ -364,78 +395,62 @@ def select_decode_keep_indices(
                 and len(keep_indices) >= max_compact_batch_size
             ):
                 break
-            tokens = budget_attention_tokens(
-                req,
-                compact_attention_cost_ratio=compact_attention_cost_ratio,
-            )
-            if (
-                attention_budget is not None
-                and used_attention_tokens + tokens > attention_budget
-            ):
-                break
-            keep_indices.append(idx)
-            used_attention_tokens += tokens
-        return keep_indices
-
-    keep_indices: List[int] = []
-    keep_ids: set[int] = set()
-    kept_compact_reqs = 0
-    used_attention_tokens = 0
-
-    def can_fit(req: Any) -> bool:
-        if max_compact_batch_size and kept_compact_reqs >= max_compact_batch_size:
-            return False
-        if attention_budget is not None:
-            return (
-                used_attention_tokens
-                + budget_attention_tokens(
+            if attention_budget is not None:
+                tokens = budget_attention_tokens(
                     req,
                     compact_attention_cost_ratio=compact_attention_cost_ratio,
                 )
-                <= attention_budget
-            )
-        return True
+                if used_attention_tokens + tokens > attention_budget:
+                    break
+                used_attention_tokens += tokens
+            keep_indices.append(idx)
+        return keep_indices
 
-    def add_req(idx: int, *, force: bool = False) -> bool:
-        nonlocal kept_compact_reqs, used_attention_tokens
-        req = batch_reqs[idx]
-        if id(req) in keep_ids:
-            return True
-        if not force and not can_fit(req):
-            return False
-        keep_indices.append(idx)
-        keep_ids.add(id(req))
-        if is_context_engineering_compact(req):
-            kept_compact_reqs += 1
-        used_attention_tokens += budget_attention_tokens(
-            req,
+    keep_indices = list(non_compact_indices)
+    kept_compact_reqs = 0
+
+    if attention_budget is None:
+        if compact_by_pair_key:
+            for pair_key in main_pair_keys_in_order:
+                if (
+                    max_compact_batch_size
+                    and kept_compact_reqs >= max_compact_batch_size
+                ):
+                    break
+                paired = compact_by_pair_key.get(pair_key)
+                if paired:
+                    compact_idx, _ = paired.popleft()
+                    keep_indices.append(compact_idx)
+                    kept_compact_reqs += 1
+        return sorted(keep_indices)
+
+    used_attention_tokens = sum(
+        budget_attention_tokens(
+            batch_reqs[idx],
             compact_attention_cost_ratio=compact_attention_cost_ratio,
         )
-        return True
-
-    compact_by_pair_key: dict[str, Deque[Tuple[int, Any]]] = {}
-    for idx, req in enumerate(batch_reqs):
-        if not is_context_engineering_compact(req):
-            continue
-        pair_key = context_engineering_pair_key(req)
-        if pair_key:
-            compact_by_pair_key.setdefault(pair_key, deque()).append((idx, req))
-
-    main_pair_keys_in_order: List[str] = []
-    for idx, req in enumerate(batch_reqs):
-        if is_context_engineering_compact(req):
-            continue
-        add_req(idx, force=True)
-        if is_context_engineering_main(req):
-            pair_key = context_engineering_pair_key(req)
-            if pair_key:
-                main_pair_keys_in_order.append(pair_key)
-
-    for pair_key in main_pair_keys_in_order:
-        paired = compact_by_pair_key.get(pair_key)
-        if paired:
-            compact_idx, _ = paired.popleft()
-            add_req(compact_idx)
+        for idx in non_compact_indices
+    )
+    if compact_by_pair_key:
+        for pair_key in main_pair_keys_in_order:
+            if (
+                max_compact_batch_size
+                and kept_compact_reqs >= max_compact_batch_size
+            ):
+                break
+            paired = compact_by_pair_key.get(pair_key)
+            if not paired:
+                continue
+            compact_idx, compact_req = paired.popleft()
+            tokens = budget_attention_tokens(
+                compact_req,
+                compact_attention_cost_ratio=compact_attention_cost_ratio,
+            )
+            if used_attention_tokens + tokens > attention_budget:
+                continue
+            keep_indices.append(compact_idx)
+            kept_compact_reqs += 1
+            used_attention_tokens += tokens
 
     return sorted(keep_indices)
 
@@ -471,30 +486,34 @@ def _is_finished(req: Any) -> bool:
 
 
 def batch_context_engineering_stats(reqs: Iterable[Any]) -> dict[str, int]:
-    req_list = list(reqs)
-    main_pair_keys = {
-        context_engineering_pair_key(req)
-        for req in req_list
-        if is_context_engineering_main(req) and context_engineering_pair_key(req)
-    }
-    compact_pair_keys = [
-        context_engineering_pair_key(req)
-        for req in req_list
-        if is_context_engineering_compact(req)
-    ]
-    paired_compacts = sum(
-        1 for pair_key in compact_pair_keys if pair_key and pair_key in main_pair_keys
+    main_count = 0
+    compact_count = 0
+    foreground_count = 0
+    main_pair_keys: set[str] = set()
+    compact_pair_keys: List[str] = []
+    for req in reqs:
+        if is_context_engineering_main(req):
+            main_count += 1
+            pair_key = context_engineering_pair_key(req)
+            if pair_key:
+                main_pair_keys.add(pair_key)
+        elif is_context_engineering_compact(req):
+            compact_count += 1
+            pair_key = context_engineering_pair_key(req)
+            if pair_key:
+                compact_pair_keys.append(pair_key)
+        else:
+            foreground_count += 1
+    paired_compacts = (
+        sum(1 for pair_key in compact_pair_keys if pair_key in main_pair_keys)
+        if compact_pair_keys and main_pair_keys
+        else 0
     )
     return {
-        "main": sum(1 for req in req_list if is_context_engineering_main(req)),
-        "compact": sum(1 for req in req_list if is_context_engineering_compact(req)),
+        "main": main_count,
+        "compact": compact_count,
         "paired_compact": paired_compacts,
-        "foreground": sum(
-            1
-            for req in req_list
-            if not is_context_engineering_main(req)
-            and not is_context_engineering_compact(req)
-        ),
+        "foreground": foreground_count,
     }
 
 

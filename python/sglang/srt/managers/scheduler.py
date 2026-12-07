@@ -104,8 +104,13 @@ from sglang.srt.lora.lora_drainer import LoRADrainer
 from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
 from sglang.srt.managers.pair_scheduler import (
+    CompactResumeContext,
+    allow_compact_drain,
     build_compact_resume_context,
     can_resume_compact_req,
+    context_engineering_pair_key,
+    is_context_engineering_compact,
+    is_context_engineering_main,
     order_prefill_waiting_queue,
     select_decode_keep_indices,
     select_main_turn_decode_keep_indices,
@@ -3029,19 +3034,44 @@ class Scheduler(
             (time.perf_counter() - check_start) * 1000,
         )
 
-        resume_context = build_compact_resume_context(running_batch.reqs)
         prealloc = (
             self.disagg_decode_prealloc_queue
             if self.disaggregation_mode == DisaggregationMode.DECODE
             else None
         )
         pending = prealloc.pending_compact_resumes if prealloc is not None else {}
+
+        # Single pass over running_batch.reqs to collect running main pair keys
+        # and already-paired running compacts.
+        main_pair_keys_in_order: List[str] = []
+        main_pair_key_counts: Dict[str, int] = {}
+        running_compact_key_counts: Dict[str, int] = {}
+        has_running_main = False
+        for req in running_batch.reqs:
+            if is_context_engineering_main(req):
+                has_running_main = True
+                pair_key = context_engineering_pair_key(req)
+                if pair_key:
+                    main_pair_keys_in_order.append(pair_key)
+                    main_pair_key_counts[pair_key] = (
+                        main_pair_key_counts.get(pair_key, 0) + 1
+                    )
+            elif is_context_engineering_compact(req):
+                pair_key = context_engineering_pair_key(req)
+                if pair_key:
+                    running_compact_key_counts[pair_key] = (
+                        running_compact_key_counts.get(pair_key, 0) + 1
+                    )
+
+        main_pair_keys = frozenset(main_pair_key_counts.keys())
+        resume_context = CompactResumeContext(main_pair_keys, has_running_main)
         # The main may have stopped running while its compact was loading.
         # Return the new allocations to the pool while retaining the checkpoint.
-        for req in self.paused_compact_queue:
-            if req.rid in pending and prealloc.compact_resume_ready(req):
-                if not can_resume_compact_req(req, resume_context=resume_context):
-                    prealloc.release_compact_resume(pending[req.rid])
+        if pending:
+            for req in self.paused_compact_queue:
+                if req.rid in pending and prealloc.compact_resume_ready(req):
+                    if not can_resume_compact_req(req, resume_context=resume_context):
+                        prealloc.release_compact_resume(pending[req.rid])
 
         available_batch_slots = max(
             0, self.max_running_requests - len(running_batch.reqs)
@@ -3049,54 +3079,160 @@ class Scheduler(
         if not available_batch_slots:
             return running_batch
 
-        runnable = [
-            req
-            for req in self.paused_compact_queue
-            if (
-                req.req_pool_idx is not None
-                or getattr(req, "is_context_engineering_cache_paused", False)
-            )
-            and (req.rid not in pending or prealloc.compact_resume_ready(req))
-            and can_resume_compact_req(req, resume_context=resume_context)
-        ]
-        if not runnable:
-            return running_batch
-
-        # Prefer requests that already hold a restored slot.
-        runnable.sort(key=lambda req: req.rid not in pending)
-        runnable = runnable[:available_batch_slots]
-        if not runnable:
-            return running_batch
-
-        combined_reqs = running_batch.reqs + runnable
-        keep_indices = select_decode_keep_indices(
-            combined_reqs,
-            self.waiting_queue,
-            max_compact_batch_size=(
-                self.server_args.context_engineering_compact_decode_max_batch_size
-            ),
-            attention_budget=(
-                self.server_args.context_engineering_decode_attention_token_budget
-            ),
-            compact_attention_cost_ratio=(
-                self.server_args.context_engineering_compact_attention_cost_ratio
-            ),
+        max_compact_bs = (
+            self.server_args.context_engineering_compact_decode_max_batch_size
         )
-        running_len = len(running_batch.reqs)
-        keep_set = set(keep_indices)
-        resumed_reqs = [
-            req
-            for offset, req in enumerate(runnable, start=running_len)
-            if offset in keep_set
-        ]
-        selected_ids = {id(req) for req in resumed_reqs}
-        for req in self.paused_compact_queue:
-            if (
-                id(req) not in selected_ids
-                and req.rid in pending
-                and prealloc.compact_resume_ready(req)
+        attention_budget = (
+            self.server_args.context_engineering_decode_attention_token_budget
+        )
+
+        # Compute how many additional paired compacts can still be admitted for
+        # each active main pair_key before building candidate lists or touching
+        # cross-rank collectives.
+        running_paired_compacts = 0
+        remaining_pair_slots: Dict[str, int] = {}
+        if has_running_main:
+            for pair_key, main_cnt in main_pair_key_counts.items():
+                already_paired = min(
+                    main_cnt, running_compact_key_counts.get(pair_key, 0)
+                )
+                running_paired_compacts += already_paired
+                rem = main_cnt - already_paired
+                if rem > 0:
+                    remaining_pair_slots[pair_key] = rem
+
+        def _release_unselected_ready_pending(selected_ids: set[int]) -> None:
+            if not pending:
+                return
+            for req in self.paused_compact_queue:
+                if (
+                    id(req) not in selected_ids
+                    and req.rid in pending
+                    and prealloc.compact_resume_ready(req)
+                ):
+                    prealloc.release_compact_resume(pending[req.rid])
+
+        if has_running_main:
+            if (max_compact_bs and running_paired_compacts >= max_compact_bs) or (
+                not remaining_pair_slots
             ):
-                prealloc.release_compact_resume(pending[req.rid])
+                _release_unselected_ready_pending(set())
+                return running_batch
+
+        is_decode_disagg = self.disaggregation_mode == DisaggregationMode.DECODE
+        no_new_slot_runnable: List[Req] = []
+        new_local_cache_runnable: List[Req] = []
+        for req in self.paused_compact_queue:
+            is_cache_paused = bool(
+                getattr(req, "is_context_engineering_cache_paused", False)
+            )
+            if req.req_pool_idx is None and not is_cache_paused:
+                continue
+            in_pending = req.rid in pending
+            if in_pending and not prealloc.compact_resume_ready(req):
+                continue
+            if has_running_main:
+                pair_key = context_engineering_pair_key(req)
+                if not pair_key or pair_key not in remaining_pair_slots:
+                    continue
+            elif not can_resume_compact_req(req, resume_context=resume_context):
+                continue
+
+            needs_new_local_slot = (
+                is_cache_paused
+                and is_decode_disagg
+                and req.context_engineering_pause_node is not None
+                and not in_pending
+            )
+            if needs_new_local_slot:
+                new_local_cache_runnable.append(req)
+            else:
+                no_new_slot_runnable.append(req)
+
+        if not no_new_slot_runnable and not new_local_cache_runnable:
+            _release_unselected_ready_pending(set())
+            return running_batch
+
+        # Prefer requests that already hold a restored slot (pending ready).
+        if len(no_new_slot_runnable) > 1 and pending:
+            no_new_slot_runnable.sort(key=lambda req: req.rid not in pending)
+
+        remaining_compact_budget = (
+            max(0, max_compact_bs - running_paired_compacts)
+            if max_compact_bs and has_running_main
+            else available_batch_slots
+        )
+        max_admittable = min(available_batch_slots, remaining_compact_budget)
+        if max_admittable <= 0:
+            _release_unselected_ready_pending(set())
+            return running_batch
+
+        # Only query cross-rank free req_pool slots when Stage B (new local
+        # cache-paused resumes) is actually needed, and short-circuit BEFORE
+        # running selection if no free slots exist.
+        local_resume_slots: Optional[int] = None
+        if new_local_cache_runnable:
+            if len(no_new_slot_runnable) >= max_admittable:
+                new_local_cache_runnable = []
+            else:
+                local_resume_slots = prealloc.compact_resume_free_req_slots()
+                if local_resume_slots <= 0:
+                    new_local_cache_runnable = []
+
+        if not no_new_slot_runnable and not new_local_cache_runnable:
+            _release_unselected_ready_pending(set())
+            return running_batch
+
+        if attention_budget is None and has_running_main:
+            # Fast O(N) selection identical to select_decode_keep_indices when
+            # attention_budget is disabled: admit at most one compact per
+            # unpaired running main pair_key in running_batch main order,
+            # preferring requests that already hold a restored slot.
+            candidates_by_key: Dict[str, deque] = {}
+            for req in no_new_slot_runnable:
+                pk = context_engineering_pair_key(req)
+                if pk:
+                    candidates_by_key.setdefault(pk, deque()).append(req)
+            for req in new_local_cache_runnable:
+                pk = context_engineering_pair_key(req)
+                if pk:
+                    candidates_by_key.setdefault(pk, deque()).append(req)
+
+            resumed_reqs: List[Req] = []
+            rem_slots_for_key = dict(remaining_pair_slots)
+            for pk in main_pair_keys_in_order:
+                if len(resumed_reqs) >= max_admittable:
+                    break
+                if rem_slots_for_key.get(pk, 0) <= 0:
+                    continue
+                q = candidates_by_key.get(pk)
+                if q:
+                    resumed_reqs.append(q.popleft())
+                    rem_slots_for_key[pk] -= 1
+        else:
+            runnable = (no_new_slot_runnable + new_local_cache_runnable)[
+                :available_batch_slots
+            ]
+            combined_reqs = running_batch.reqs + runnable
+            keep_indices = select_decode_keep_indices(
+                combined_reqs,
+                self.waiting_queue,
+                max_compact_batch_size=max_compact_bs,
+                attention_budget=attention_budget,
+                compact_attention_cost_ratio=(
+                    self.server_args.context_engineering_compact_attention_cost_ratio
+                ),
+            )
+            running_len = len(running_batch.reqs)
+            keep_set = set(keep_indices)
+            resumed_reqs = [
+                req
+                for offset, req in enumerate(runnable, start=running_len)
+                if offset in keep_set
+            ]
+
+        selected_ids = {id(req) for req in resumed_reqs}
+        _release_unselected_ready_pending(selected_ids)
         if not resumed_reqs:
             return running_batch
 
@@ -3110,10 +3246,9 @@ class Scheduler(
         ]
         local_resumed_reqs = []
         pd_rebootstrap_reqs = []
-        local_resume_slots = None
         for req in cache_resumed_reqs:
             if (
-                self.disaggregation_mode == DisaggregationMode.DECODE
+                is_decode_disagg
                 and req.context_engineering_pause_node is not None
             ):
                 # Preallocated and transferring requests also hold pool slots.
@@ -3122,7 +3257,7 @@ class Scheduler(
                 if not already_reserved:
                     if local_resume_slots is None:
                         local_resume_slots = prealloc.compact_resume_free_req_slots()
-                    if local_resume_slots == 0:
+                    if local_resume_slots <= 0:
                         continue
                 resume_start = time.perf_counter()
                 committed_len = req.context_engineering_pause_committed_len
@@ -4497,8 +4632,24 @@ class Scheduler(
             )
             return []
 
+        attention_budget = (
+            self.server_args.context_engineering_decode_attention_token_budget
+        )
+        batch_sig = None
+        if attention_budget is None:
+            batch_sig = (
+                getattr(self, "_pair_metadata_version", 0),
+                tuple(id(req) for req in batch.reqs),
+            )
+            if batch_sig == getattr(self, "_last_clean_compact_budget_sig", None):
+                self.metrics_reporter.record_context_engineering_check_timing(
+                    "pair_retract_check",
+                    (time.perf_counter() - check_start) * 1000,
+                )
+                return []
+
         compact_only = bool(batch.reqs) and all(
-            req.is_context_engineering_compact() for req in batch.reqs
+            is_context_engineering_compact(req) for req in batch.reqs
         )
         keep_indices = select_decode_keep_indices(
             batch.reqs,
@@ -4506,19 +4657,20 @@ class Scheduler(
             max_compact_batch_size=(
                 self.server_args.context_engineering_compact_decode_max_batch_size
             ),
-            attention_budget=(
-                self.server_args.context_engineering_decode_attention_token_budget
-            ),
+            attention_budget=attention_budget,
             compact_attention_cost_ratio=(
                 self.server_args.context_engineering_compact_attention_cost_ratio
             ),
         )
         if len(keep_indices) == len(batch.reqs):
+            if batch_sig is not None:
+                self._last_clean_compact_budget_sig = batch_sig
             self.metrics_reporter.record_context_engineering_check_timing(
                 "pair_retract_check",
                 (time.perf_counter() - check_start) * 1000,
             )
             return []
+        self._last_clean_compact_budget_sig = None
 
         keep_set = set(keep_indices)
         retracted_reqs = [
@@ -5712,6 +5864,18 @@ class Scheduler(
         if label_patch or recv_req.replace_custom_labels:
             req.allow_compact_drain = req._derive_allow_compact_drain()
             updated_fields.append("allow_compact_drain")
+
+        if any(
+            field in updated_fields
+            for field in (
+                "context_engineering_kind",
+                "context_engineering_pair_key",
+                "allow_compact_drain",
+            )
+        ):
+            self._pair_metadata_version = (
+                getattr(self, "_pair_metadata_version", 0) + 1
+            )
 
         return list(dict.fromkeys(updated_fields)), skipped_fields
 
