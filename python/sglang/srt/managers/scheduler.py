@@ -3074,6 +3074,8 @@ class Scheduler(
                         prealloc.release_compact_resume(pending[req.rid])
                         if hasattr(prealloc, "clear_synced_free_req_slots"):
                             prealloc.clear_synced_free_req_slots()
+                        if hasattr(prealloc, "clear_synced_kv_avail_tokens"):
+                            prealloc.clear_synced_kv_avail_tokens()
 
         available_batch_slots = max(
             0, self.max_running_requests - len(running_batch.reqs)
@@ -3801,6 +3803,38 @@ class Scheduler(
             and self.disaggregation_mode == DisaggregationMode.DECODE
         )
 
+    def _local_mamba_radix_pause_page_size(self) -> int:
+        """Return page_size (>1) when local Mamba radix pause requires page alignment."""
+        if self.disaggregation_mode != DisaggregationMode.DECODE:
+            return 1
+        tree_cache = getattr(self, "tree_cache", None)
+        if tree_cache is None:
+            return 1
+        if not (
+            getattr(tree_cache, "supports_mamba", lambda: False)()
+            and hasattr(tree_cache, "protect_cache_paused_node")
+        ):
+            return 1
+        spec_algorithm = getattr(self, "spec_algorithm", None)
+        if spec_algorithm is not None and not spec_algorithm.is_none():
+            return 1
+        allocator = getattr(self, "token_to_kv_pool_allocator", None)
+        page_size = int(getattr(allocator, "page_size", 1) or 1)
+        return page_size if page_size > 1 else 1
+
+    def _in_flight_overlap_req_ids(self) -> Optional[set[int]]:
+        """Return object IDs of requests currently in flight in overlap last_batch.
+
+        Returns None when last_batch is not tracked (e.g. stripped unit-test stubs),
+        in which case callers preserve existing deferred-pause behavior.
+        """
+        if not hasattr(self, "last_batch"):
+            return None
+        last_batch = self.last_batch
+        if last_batch is None or not getattr(last_batch, "reqs", None):
+            return set()
+        return {id(req) for req in last_batch.reqs}
+
     def _park_compact_in_radix_cache(self, req: Req) -> bool:
         """Detach a compact Req while leaving committed KV evictable in radix."""
 
@@ -4299,10 +4333,19 @@ class Scheduler(
             headroom_pages = self._async_retract_headroom_pages_per_req()
             if headroom_pages <= 0 or len(batch.reqs) <= 1 or pending_d2h:
                 return False
-            local_avail = self.token_to_kv_pool_allocator.available_size()
-            if self.server_args.disaggregation_decode_enable_radix_cache:
-                local_avail += self.tree_cache.evictable_size()
-            min_avail = prealloc._compact_resume_min_across_ranks(local_avail)
+            synced_min_avail = (
+                prealloc.consume_synced_kv_avail_tokens()
+                if self.server_args.disaggregation_decode_enable_radix_cache
+                and hasattr(prealloc, "consume_synced_kv_avail_tokens")
+                else None
+            )
+            if synced_min_avail is not None:
+                min_avail = synced_min_avail
+            else:
+                local_avail = self.token_to_kv_pool_allocator.available_size()
+                if self.server_args.disaggregation_decode_enable_radix_cache:
+                    local_avail += self.tree_cache.evictable_size()
+                min_avail = prealloc._compact_resume_min_across_ranks(local_avail)
             threshold = (
                 batch.new_tokens_required_next_decode()
                 + len(batch.reqs) * headroom_pages * page_size
@@ -4442,8 +4485,14 @@ class Scheduler(
 
         # Eagerly release lock_ref on completed write-through nodes so they
         # become evictable, improving batch scheduling headroom.
+        # In PD decode with decode hicache enabled, process_decode_queue()
+        # already ran check_hicache_events() (which calls writing_check) in the
+        # same scheduler iteration, so skip the redundant Gloo collective here.
         if self.enable_hierarchical_cache:
-            self.tree_cache.flush_write_through_acks()
+            hicache_checked = getattr(self, "_hicache_checked_in_step", False)
+            self._hicache_checked_in_step = False
+            if not hicache_checked:
+                self.tree_cache.flush_write_through_acks()
             self._advance_pending_compact_pause_backups()
             if decode_timing is not None:
                 stage_start_ns = decode_timing.record(
@@ -4716,21 +4765,57 @@ class Scheduler(
                 return []
 
             pending_ids = {id(req) for req in self.pending_compact_pause_queue}
-            newly_pending = []
+            pending_backups = getattr(self, "pending_compact_pause_backups", {})
+            align_page_size = self._local_mamba_radix_pause_page_size()
+            in_flight_ids = self._in_flight_overlap_req_ids()
+
+            to_remove_ids: set[int] = set()
+            actually_paused_ready = 0
             for req in retracted_reqs:
                 if id(req) in paused_ids or id(req) in pending_ids:
                     raise AssertionError(
                         f"Compact request {req.rid} is already cache-paused or pending"
                     )
+
+                # Under local Mamba radix_evictable pause, radix can only detach
+                # at page_size boundaries. Keep unaligned compacts in running_batch
+                # for at most (page_size - 1) decode steps so they park cleanly
+                # and release req_pool_idx / Mamba / GPU KV instead of pinning
+                # GPU-resident state for the entire tool-call wait.
+                if align_page_size > 1:
+                    committed_len = req.effective_kv_committed_len()
+                    if committed_len <= 0 or committed_len % align_page_size != 0:
+                        continue
+
+                # If req is NOT in the in-flight overlap last_batch (e.g. just
+                # merged from prebuilt or just resumed on this step), it has no
+                # pending GPU decode commit and would never match completed_batch
+                # in _finalize_pending_compact_pauses(). Park it immediately.
+                if in_flight_ids is not None and id(req) not in in_flight_ids:
+                    if self._park_compact_in_radix_cache(req):
+                        to_remove_ids.add(id(req))
+                        if getattr(req, "rid", None) not in pending_backups:
+                            self.paused_compact_queue.append(req)
+                            paused_ids.add(id(req))
+                            actually_paused_ready += 1
+                    continue
+
                 req.is_context_engineering_pause_pending = True
                 self.pending_compact_pause_queue.append(req)
-                newly_pending.append(req)
-            pending_ids = {id(req) for req in newly_pending}
-            batch.filter_batch(
-                keep_indices=[
-                    i for i, req in enumerate(batch.reqs) if id(req) not in pending_ids
-                ]
-            )
+                pending_ids.add(id(req))
+                to_remove_ids.add(id(req))
+
+            if actually_paused_ready:
+                self.metrics_reporter.num_paused_reqs += actually_paused_ready
+
+            if to_remove_ids:
+                batch.filter_batch(
+                    keep_indices=[
+                        i
+                        for i, req in enumerate(batch.reqs)
+                        if id(req) not in to_remove_ids
+                    ]
+                )
             return []
 
         if self._gpu_resident_compact_pause_enabled():

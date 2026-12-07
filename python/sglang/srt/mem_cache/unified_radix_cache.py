@@ -2721,6 +2721,12 @@ class UnifiedRadixCache(BasePrefixCache):
         self._last_synced_free_req_slots = None
         return slots
 
+    def pop_synced_kv_avail_tokens(self) -> Optional[int]:
+        """Return and clear the collective minimum available+evictable KV tokens."""
+        tokens = getattr(self, "_last_synced_kv_avail_tokens", None)
+        self._last_synced_kv_avail_tokens = None
+        return tokens
+
     def _sync_hicache_ready_counts(
         self,
     ) -> tuple[int, int, int, int, tuple[int, ...], tuple[PoolName, ...]]:
@@ -2761,9 +2767,19 @@ class UnifiedRadixCache(BasePrefixCache):
         include_free_req_slots = req_pool is not None and callable(
             getattr(req_pool, "available_size", None)
         )
-        extra_free_req_slots = (
-            (int(req_pool.available_size()),) if include_free_req_slots else ()
+        kv_alloc = getattr(self, "token_to_kv_pool_allocator", None)
+        include_kv_avail = kv_alloc is not None and callable(
+            getattr(kv_alloc, "available_size", None)
         )
+        extra_tail: list[int] = []
+        if include_free_req_slots:
+            extra_tail.append(int(req_pool.available_size()))
+        if include_kv_avail:
+            kv_avail = int(kv_alloc.available_size())
+            evict_fn = getattr(self, "evictable_size", None)
+            if callable(evict_fn):
+                kv_avail += int(evict_fn())
+            extra_tail.append(kv_avail)
 
         ready_counts = torch.tensor(
             [
@@ -2772,7 +2788,7 @@ class UnifiedRadixCache(BasePrefixCache):
                 retract_d2h_acks,
                 retract_h2d_acks,
                 *storage_queue_sizes,
-                *extra_free_req_slots,
+                *extra_tail,
             ],
             dtype=torch.int,
             device="cpu",
@@ -2793,12 +2809,18 @@ class UnifiedRadixCache(BasePrefixCache):
                 )
 
         count_values = list(map(int, ready_counts.tolist()))
+        storage_end = len(count_values) - len(extra_tail)
+        tail_idx = storage_end
         if include_free_req_slots:
-            self._last_synced_free_req_slots = count_values[-1]
-            storage_counts = tuple(count_values[4:-1])
+            self._last_synced_free_req_slots = count_values[tail_idx]
+            tail_idx += 1
         else:
             self._last_synced_free_req_slots = None
-            storage_counts = tuple(count_values[4:])
+        if include_kv_avail:
+            self._last_synced_kv_avail_tokens = count_values[tail_idx]
+        else:
+            self._last_synced_kv_avail_tokens = None
+        storage_counts = tuple(count_values[4:storage_end])
         return (
             count_values[0],
             count_values[1],
@@ -2944,6 +2966,7 @@ class UnifiedRadixCache(BasePrefixCache):
 
         if self.pp_size != 1:
             self._last_synced_free_req_slots = None
+            self._last_synced_kv_avail_tokens = None
             self.writing_check()
             self.loading_check()
             if self.cache_controller is not None:

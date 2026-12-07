@@ -400,6 +400,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.pending_retract_h2d: Dict[str, _PendingRetractH2D] = {}
         self.pending_compact_resumes: Dict[str, DecodeRequest] = {}
         self._synced_free_req_slots: Optional[int] = None
+        self._synced_kv_avail_tokens: Optional[int] = None
         self.pending_reqs: List[DecodeRequest] = []
         self._ensure_retry_count: Dict[str, int] = {}
         self._max_ensure_retries: int = 15  # scheduling cycles
@@ -835,6 +836,29 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self._synced_free_req_slots = None
         return slots
 
+    def _local_kv_avail_for_async_retract(self) -> Optional[int]:
+        kv_alloc = getattr(self, "token_to_kv_pool_allocator", None)
+        if kv_alloc is None or not callable(getattr(kv_alloc, "available_size", None)):
+            return None
+        local_avail = int(kv_alloc.available_size())
+        server_args = getattr(getattr(self, "scheduler", None), "server_args", None)
+        if getattr(server_args, "disaggregation_decode_enable_radix_cache", False):
+            evict_fn = getattr(getattr(self, "tree_cache", None), "evictable_size", None)
+            if callable(evict_fn):
+                local_avail += int(evict_fn())
+        return local_avail
+
+    def set_synced_kv_avail_tokens(self, tokens: int) -> None:
+        self._synced_kv_avail_tokens = int(tokens)
+
+    def clear_synced_kv_avail_tokens(self) -> None:
+        self._synced_kv_avail_tokens = None
+
+    def consume_synced_kv_avail_tokens(self) -> Optional[int]:
+        tokens = getattr(self, "_synced_kv_avail_tokens", None)
+        self._synced_kv_avail_tokens = None
+        return tokens
+
     def compact_resume_free_req_slots(self) -> int:
         synced = self.consume_synced_free_req_slots()
         if synced is not None:
@@ -845,6 +869,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
     def _compact_resume_has_capacity(self, local_capacity: bool) -> bool:
         return bool(self._compact_resume_min_across_ranks(int(local_capacity)))
+
+    def _compact_resume_min_flags(self, flags: Sequence[int]) -> list[int]:
+        value = torch.tensor(list(flags), dtype=torch.int, device="cpu")
+        self.tree_cache._all_reduce_attn_groups(value, torch.distributed.ReduceOp.MIN)
+        return [int(v) for v in value.tolist()]
 
     def restore_cache_paused_req(self, req: Req) -> bool:
         """Prepare a local resume or admit it after asynchronous restore."""
@@ -861,45 +890,83 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         if length <= 0 or node_id is None:
             return False
 
-        all_token_ids = req.origin_input_ids + req.output_ids
+        # O(1) boundary check without copying (origin_input_ids + output_ids).
+        input_len = len(req.origin_input_ids)
+        total_len = input_len + len(req.output_ids)
         pending_token_id = req.context_engineering_pause_pending_token_id
-        if len(all_token_ids) == length:
-            if pending_token_id is None or length < len(req.origin_input_ids):
+        if total_len == length:
+            if pending_token_id is None or length < input_len:
                 raise RuntimeError(
                     f"Compact local cache resume lost its pending token: rid={req.rid} "
-                    f"committed_len={length} visible_tokens={len(all_token_ids)}"
+                    f"committed_len={length} visible_tokens={total_len}"
                 )
             req.output_ids.append(pending_token_id)
-            all_token_ids = req.origin_input_ids + req.output_ids
+            total_len += 1
+        boundary_token_id = (
+            req.output_ids[length - input_len]
+            if total_len == length + 1 and length >= input_len
+            else (
+                req.origin_input_ids[length]
+                if total_len == length + 1
+                else None
+            )
+        )
         if (
-            len(all_token_ids) != length + 1
+            total_len != length + 1
             or pending_token_id is None
-            or all_token_ids[length] != pending_token_id
+            or boundary_token_id != pending_token_id
         ):
             raise RuntimeError(
                 f"Compact local cache resume boundary mismatch: rid={req.rid} "
-                f"committed_len={length} visible_tokens={len(all_token_ids)}"
+                f"committed_len={length} visible_tokens={total_len}"
             )
 
-        token_ids = all_token_ids[:length]
-        mamba_match = match_prefix_for_req(
-            self.tree_cache, req, token_ids, include_req=True
-        )
         tree_core = self.tree_cache.tree_core
-        has_mamba_checkpoint = mamba_match.best_match_node == node_id and (
-            tree_core.get_component_device_value(node_id, ComponentType.MAMBA)
-            is not None
-            or tree_core.component_has_host_value_only(node_id, ComponentType.MAMBA)
-        )
-        full_match = match_prefix_for_req(
-            self.tree_cache,
-            req,
-            token_ids,
-            include_req=True,
-            match_full_kv_only=True,
-        )
-        prefix_len = len(full_match.device_indices)
-        total_prefix_len = prefix_len + full_match.host_hit_length
+        # O(depth) L1 fast path using the exact paused node_id, skipping two
+        # full-length match_prefix_for_req() tree walks when KV & Mamba are
+        # still GPU-resident.
+        fast_l1_hit = False
+        mamba_dev = None
+        collect_fn = getattr(tree_core, "collect_full_kv_indices_to_node", None)
+        if callable(collect_fn):
+            mamba_dev = tree_core.get_component_device_value(
+                node_id, ComponentType.MAMBA
+            )
+            if mamba_dev is not None:
+                fast_full = collect_fn(node_id)
+                if fast_full is not None and len(fast_full[0]) == length:
+                    device_indices, last_device_node = fast_full
+                    host_hit_length = 0
+                    has_mamba_checkpoint = True
+                    fast_l1_hit = True
+
+        if not fast_l1_hit:
+            token_ids = (req.origin_input_ids + req.output_ids)[:length]
+            mamba_match = match_prefix_for_req(
+                self.tree_cache, req, token_ids, include_req=True
+            )
+            mamba_dev = tree_core.get_component_device_value(
+                node_id, ComponentType.MAMBA
+            )
+            has_mamba_checkpoint = mamba_match.best_match_node == node_id and (
+                mamba_dev is not None
+                or tree_core.component_has_host_value_only(
+                    node_id, ComponentType.MAMBA
+                )
+            )
+            full_match = match_prefix_for_req(
+                self.tree_cache,
+                req,
+                token_ids,
+                include_req=True,
+                match_full_kv_only=True,
+            )
+            device_indices = full_match.device_indices
+            last_device_node = full_match.last_device_node
+            host_hit_length = full_match.host_hit_length
+
+        prefix_len = len(device_indices)
+        total_prefix_len = prefix_len + host_hit_length
         fill_len = self._pre_alloc_fill_len(req)
         pool = self.req_to_token_pool
         required_mamba_slots = 1
@@ -910,14 +977,14 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 else pool.mamba_ping_pong_track_buffer_size
             )
         pm = DecodePrefixMatch(
-            prefix_indices=full_match.device_indices,
-            l2_host_hit_length=full_match.host_hit_length,
+            prefix_indices=device_indices,
+            l2_host_hit_length=host_hit_length,
             l3_storage_hit_length=0,
-            last_device_node=full_match.last_device_node,
+            last_device_node=last_device_node,
             match_full_kv_only=False,
         )
-        lock = self.tree_cache.inc_lock_ref(full_match.last_device_node)
-        req.radix_lock_node = full_match.last_device_node
+        lock = self.tree_cache.inc_lock_ref(last_device_node)
+        req.radix_lock_node = last_device_node
         req.radix_lock_prefix_len = prefix_len
         req.swa_uuid_for_lock = lock.swa_uuid_for_lock
         req.skip_lock_node_ids = lock.skip_lock_node_ids
@@ -928,22 +995,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 fill_len=length, prefix_len=prefix_len
             )
             available = self.token_to_kv_pool_allocator.available_size()
-            mamba_available = (
-                pool.mamba_allocator.available_size()
-                + self.tree_cache.mamba_evictable_size()
-            )
+            mamba_free = pool.mamba_allocator.available_size()
+            mamba_available = mamba_free + self.tree_cache.mamba_evictable_size()
             reserved_tokens = self._hicache_pending_restore_tokens()
-            if not self._compact_resume_has_capacity(
+            local_has_capacity = (
                 has_mamba_checkpoint
                 and total_prefix_len == fill_len == length
                 and pool.available_size() >= 1
                 and mamba_available >= required_mamba_slots
                 and available + self.tree_cache.full_evictable_size()
                 >= needed + reserved_tokens
-            ):
+            )
+            # When every rank has a full L1 hit with enough free KV & Mamba slots
+            # without eviction and no ongoing load_back, combine capacity + direct
+            # L1 admission checks into a single Gloo MIN collective.
+            local_fast_l1_direct = (
+                local_has_capacity
+                and host_hit_length == 0
+                and mamba_dev is not None
+                and needed == 0
+                and available >= reserved_tokens
+                and mamba_free >= required_mamba_slots
+                and not self.tree_cache.ongoing_load_back
+            )
+            cap_ok, fast_l1_direct_ok = self._compact_resume_min_flags(
+                (int(local_has_capacity), int(local_fast_l1_direct))
+            )
+            if not cap_ok:
                 return False
             allocated = (
-                self._pre_alloc(req, full_match.device_indices, prefix_len, length)
+                self._pre_alloc(req, device_indices, prefix_len, length)
                 is not None
             )
             if allocated:
@@ -956,6 +1037,19 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 pool.free(req)
                 req.kv = None
                 req.kv_committed_len = 0
+
+            if fast_l1_direct_ok and allocated:
+                pm.mamba_host_hit_length = 0
+                pending = DecodeRequest(
+                    req=req,
+                    kv_receiver=None,
+                    prefix_match=pm,
+                    compact_resume_started_at=time.monotonic(),
+                )
+                pending.hicache_restore_status = HiCacheRestoreResult.READY
+                self._finish_cache_paused_resume(pending)
+                retained = True
+                return True
 
             # Preallocation only allocates the request state here. Check the
             # actual KV capacity after eviction before attempting load-back.
@@ -1081,6 +1175,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if pending.compact_resume_cancelled:
                 self.release_compact_resume(pending)
                 self.clear_synced_free_req_slots()
+                self.clear_synced_kv_avail_tokens()
                 self.tree_cache.dec_host_lock_refs(req.context_engineering_pause_host_lock)
                 req.context_engineering_pause_host_lock = None
                 req.context_engineering_pause_node = None
@@ -1091,6 +1186,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
             if status == HiCacheRestoreResult.FAILED:
                 self.release_compact_resume(pending)
                 self.clear_synced_free_req_slots()
+                self.clear_synced_kv_avail_tokens()
                 raise RuntimeError(f"Local cache restore failed for {req.rid}")
             if not pending.compact_resume_committed:
                 self._commit_compact_restore(pending)
@@ -1346,6 +1442,7 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
 
         if d2h_ready_count > 0 or h2d_ready_count > 0:
             self.clear_synced_free_req_slots()
+            self.clear_synced_kv_avail_tokens()
 
         if d2h_ready_count > 0:
             d2h_by_ack = {
@@ -3079,17 +3176,25 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
             return []
 
         pair_active_fn = getattr(self.scheduler, "_pair_scheduler_active", None)
+        async_retract_fn = getattr(self.scheduler, "_async_retraction_enabled", None)
         piggyback_free_slots = (
             isinstance(prealloc, DecodePreallocQueue)
-            and callable(pair_active_fn)
-            and pair_active_fn() is True
+            and (
+                (callable(pair_active_fn) and pair_active_fn() is True)
+                or (callable(async_retract_fn) and async_retract_fn() is True)
+            )
             and prealloc.can_piggyback_free_req_slots()
         )
-        extra_min_values = (
-            (int(prealloc.req_to_token_pool.available_size()),)
-            if piggyback_free_slots
-            else None
-        )
+        extra_min_values = None
+        if piggyback_free_slots:
+            local_kv_avail = prealloc._local_kv_avail_for_async_retract()
+            if local_kv_avail is not None:
+                extra_min_values = (
+                    int(prealloc.req_to_token_pool.available_size()),
+                    local_kv_avail,
+                )
+            else:
+                extra_min_values = (int(prealloc.req_to_token_pool.available_size()),)
         if self.enable_staging:
             poll_res = self._poll_with_staging(extra_min_values=extra_min_values)
         else:
@@ -3099,6 +3204,8 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
         if extra_min_values is not None and isinstance(poll_res, tuple):
             polls, reduced_extras = poll_res
             prealloc.set_synced_free_req_slots(reduced_extras[0])
+            if len(reduced_extras) >= 2:
+                prealloc.set_synced_kv_avail_tokens(reduced_extras[1])
         else:
             polls = poll_res
 
@@ -3147,6 +3254,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                 release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
                 if isinstance(prealloc, DecodePreallocQueue):
                     prealloc.clear_synced_free_req_slots()
+                    prealloc.clear_synced_kv_avail_tokens()
                 decode_req.kv_receiver.clear()
                 decode_req.kv_receiver = None
                 indices_to_remove.add(i)
@@ -3175,6 +3283,7 @@ class DecodeTransferQueue(DecodeHiCacheTransferMixin):
                     release_kv_cache(decode_req.req, self.tree_cache, is_insert=False)
                     if isinstance(prealloc, DecodePreallocQueue):
                         prealloc.clear_synced_free_req_slots()
+                        prealloc.clear_synced_kv_avail_tokens()
                     if self.scheduler.metrics_reporter.enable_metrics:
                         self.scheduler.metrics_collector.increment_transfer_failed_reqs()
                 else:
@@ -3391,6 +3500,10 @@ class SchedulerDisaggregationDecodeMixin:
                 self.disagg_decode_prealloc_queue, "clear_synced_free_req_slots"
             ):
                 self.disagg_decode_prealloc_queue.clear_synced_free_req_slots()
+                if hasattr(
+                    self.disagg_decode_prealloc_queue, "clear_synced_kv_avail_tokens"
+                ):
+                    self.disagg_decode_prealloc_queue.clear_synced_kv_avail_tokens()
             if not new_prebuilt_batch.is_empty():
                 if running_batch.is_empty():
                     running_batch = new_prebuilt_batch
@@ -3401,9 +3514,14 @@ class SchedulerDisaggregationDecodeMixin:
             if timing is not None:
                 stage_start_ns = timing.record("process_prebuilt_batch", stage_start_ns)
 
+        before_resume_count = len(running_batch.reqs)
         running_batch = self._resume_paused_compacts(running_batch)
         if hasattr(self.disagg_decode_prealloc_queue, "clear_synced_free_req_slots"):
             self.disagg_decode_prealloc_queue.clear_synced_free_req_slots()
+        if len(running_batch.reqs) != before_resume_count and hasattr(
+            self.disagg_decode_prealloc_queue, "clear_synced_kv_avail_tokens"
+        ):
+            self.disagg_decode_prealloc_queue.clear_synced_kv_avail_tokens()
         if timing is not None:
             stage_start_ns = timing.record("_resume_paused_compacts", stage_start_ns)
 
@@ -3425,6 +3543,9 @@ class SchedulerDisaggregationDecodeMixin:
         ret = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(ret)
         if timing is not None:
             timing.record("maybe_prepare_mlp_sync_batch", stage_start_ns)
+        if hasattr(self.disagg_decode_prealloc_queue, "clear_synced_kv_avail_tokens"):
+            self.disagg_decode_prealloc_queue.clear_synced_kv_avail_tokens()
+        self._hicache_checked_in_step = False
         if ret:
             set_schedule_time_batch(ret)
         if timing is not None:
@@ -3546,13 +3667,22 @@ class SchedulerDisaggregationDecodeMixin:
         prealloc = self.disagg_decode_prealloc_queue
         if hasattr(prealloc, "clear_synced_free_req_slots"):
             prealloc.clear_synced_free_req_slots()
+        if hasattr(prealloc, "clear_synced_kv_avail_tokens"):
+            prealloc.clear_synced_kv_avail_tokens()
+        self._hicache_checked_in_step = False
         if self.enable_decode_hicache:
             self.tree_cache.check_hicache_events()
+            self._hicache_checked_in_step = True
             pop_slots = getattr(self.tree_cache, "pop_synced_free_req_slots", None)
             if callable(pop_slots) and hasattr(prealloc, "set_synced_free_req_slots"):
                 synced_free_slots = pop_slots()
                 if synced_free_slots is not None:
                     prealloc.set_synced_free_req_slots(synced_free_slots)
+            pop_kv = getattr(self.tree_cache, "pop_synced_kv_avail_tokens", None)
+            if callable(pop_kv) and hasattr(prealloc, "set_synced_kv_avail_tokens"):
+                synced_kv_avail = pop_kv()
+                if synced_kv_avail is not None:
+                    prealloc.set_synced_kv_avail_tokens(synced_kv_avail)
         self._advance_pending_compact_pause_backups()
 
         resumed_h2d_reqs = prealloc.advance_async_retractions()
@@ -3571,10 +3701,11 @@ class SchedulerDisaggregationDecodeMixin:
         # Skip starting new H2D restores while D2H is still freeing GPU pages
         # under pressure, so freed pages serve the running batch first.
         if not getattr(prealloc, "pending_retract_d2h", None):
-            if prealloc.retracted_queue and hasattr(
-                prealloc, "clear_synced_free_req_slots"
-            ):
-                prealloc.clear_synced_free_req_slots()
+            if prealloc.retracted_queue:
+                if hasattr(prealloc, "clear_synced_free_req_slots"):
+                    prealloc.clear_synced_free_req_slots()
+                if hasattr(prealloc, "clear_synced_kv_avail_tokens"):
+                    prealloc.clear_synced_kv_avail_tokens()
             resumed_reqs = prealloc.resume_retracted_reqs(can_resume=can_resume)
             self.waiting_queue.extend(resumed_reqs)
         if not hasattr(self, "polling_count"):
@@ -3604,8 +3735,11 @@ class SchedulerDisaggregationDecodeMixin:
         )
         if poll_due and not has_retract_pressure:
             req_conns, _ = prealloc.pop_preallocated()
-            if req_conns and hasattr(prealloc, "clear_synced_free_req_slots"):
-                prealloc.clear_synced_free_req_slots()
+            if req_conns:
+                if hasattr(prealloc, "clear_synced_free_req_slots"):
+                    prealloc.clear_synced_free_req_slots()
+                if hasattr(prealloc, "clear_synced_kv_avail_tokens"):
+                    prealloc.clear_synced_kv_avail_tokens()
             self.disagg_decode_transfer_queue.extend(req_conns)
 
         if poll_due or prealloc.pending_compact_resumes:

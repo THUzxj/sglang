@@ -1180,6 +1180,33 @@ class SchedulerMetricsReporter:
                 f"#ce-compact: {context_stats['compact']}, "
                 f"#ce-paired-compact: {context_stats['paired_compact']}"
             )
+        paused_compacts = getattr(self.scheduler, "paused_compact_queue", ())
+        pending_pauses = getattr(self.scheduler, "pending_compact_pause_queue", ())
+        pending_pause_backups = getattr(
+            self.scheduler, "pending_compact_pause_backups", ()
+        )
+        if (
+            paused_compacts
+            or pending_pauses
+            or pending_pause_backups
+            or getattr(
+                getattr(self.scheduler, "server_args", None),
+                "enable_pair_scheduler",
+                False,
+            )
+        ):
+            paused_cache = 0
+            paused_gpu = 0
+            for req in paused_compacts:
+                if getattr(req, "req_pool_idx", None) is not None:
+                    paused_gpu += 1
+                elif getattr(req, "is_context_engineering_cache_paused", False):
+                    paused_cache += 1
+            msg += (
+                f", #paused-cmp-cache: {paused_cache}, "
+                f"#paused-cmp-gpu: {paused_gpu}, "
+                f"#pause-pending: {len(pending_pauses) + len(pending_pause_backups)}"
+            )
 
         if self.enable_mfu_metrics and gap_latency > 0:
             flops_per_s = self._mfu_log_flops / gap_latency

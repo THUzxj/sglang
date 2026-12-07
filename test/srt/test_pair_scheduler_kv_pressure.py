@@ -1000,3 +1000,265 @@ def test_sync_hicache_ready_counts_piggybacks_free_req_slots_and_invalidates_on_
     prealloc.advance_async_retractions(d2h_ready_count=1, h2d_ready_count=0)
     assert prealloc.compact_resume_free_req_slots() == 4
     prealloc._compact_resume_min_across_ranks.assert_called_once_with(5)
+
+
+def test_deferred_radix_pause_waits_for_mamba_page_boundary(monkeypatch):
+    scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.disaggregation_mode = DisaggregationMode.DECODE
+    scheduler.enable_overlap = True
+    scheduler.server_args = SimpleNamespace(
+        enable_pair_scheduler=True,
+        context_engineering_compact_pause_mode="radix_evictable",
+        context_engineering_compact_decode_max_batch_size=1,
+        context_engineering_decode_attention_token_budget=None,
+        context_engineering_compact_attention_cost_ratio=1.0,
+    )
+    scheduler.waiting_queue = []
+    scheduler.pending_compact_pause_queue = []
+    scheduler.paused_compact_queue = []
+    scheduler.metrics_reporter = MagicMock()
+    scheduler.metrics_reporter.num_paused_reqs = 0
+    scheduler.tree_cache = SimpleNamespace(
+        supports_mamba=lambda: True,
+        protect_cache_paused_node=lambda node_id: None,
+    )
+    scheduler.token_to_kv_pool_allocator = SimpleNamespace(page_size=16)
+    scheduler.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+
+    main_req = SimpleNamespace(
+        rid="main",
+        context_engineering_kind="main",
+        context_engineering_pair_key="p0",
+        is_context_engineering_compact=lambda: False,
+    )
+    committed = [30]
+    compact_req = SimpleNamespace(
+        rid="compact",
+        context_engineering_kind="compact",
+        context_engineering_pair_key="p1",
+        is_context_engineering_compact=lambda: True,
+        is_context_engineering_pause_pending=False,
+        effective_kv_committed_len=lambda: committed[0],
+    )
+    scheduler.last_batch = SimpleNamespace(reqs=[main_req, compact_req])
+    batch = SimpleNamespace(reqs=[main_req, compact_req])
+
+    def filter_batch(*, keep_indices):
+        batch.reqs = [batch.reqs[i] for i in keep_indices]
+
+    batch.filter_batch = filter_batch
+    monkeypatch.setattr(
+        scheduler_module,
+        "select_decode_keep_indices",
+        lambda *args, **kwargs: [0],
+    )
+    park = MagicMock()
+    monkeypatch.setattr(scheduler, "_park_compact_in_radix_cache", park)
+
+    # Unaligned (30 % 16 != 0): keep compact in running_batch until page boundary.
+    assert scheduler._retract_compact_decode_over_budget(batch) == []
+    assert batch.reqs == [main_req, compact_req]
+    assert scheduler.pending_compact_pause_queue == []
+    assert compact_req.is_context_engineering_pause_pending is False
+    park.assert_not_called()
+
+    # Aligned (32 % 16 == 0) and in last_batch: defer to pending_compact_pause_queue.
+    committed[0] = 32
+    assert scheduler._retract_compact_decode_over_budget(batch) == []
+    assert batch.reqs == [main_req]
+    assert scheduler.pending_compact_pause_queue == [compact_req]
+    assert compact_req.is_context_engineering_pause_pending is True
+    park.assert_not_called()
+
+
+def test_deferred_radix_pause_parks_immediately_when_not_in_last_batch(monkeypatch):
+    scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.disaggregation_mode = DisaggregationMode.DECODE
+    scheduler.enable_overlap = True
+    scheduler.server_args = SimpleNamespace(
+        enable_pair_scheduler=True,
+        context_engineering_compact_pause_mode="radix_evictable",
+        context_engineering_compact_decode_max_batch_size=1,
+        context_engineering_decode_attention_token_budget=None,
+        context_engineering_compact_attention_cost_ratio=1.0,
+    )
+    scheduler.waiting_queue = []
+    scheduler.pending_compact_pause_queue = []
+    scheduler.paused_compact_queue = []
+    scheduler.metrics_reporter = MagicMock()
+    scheduler.metrics_reporter.num_paused_reqs = 0
+    scheduler.tree_cache = SimpleNamespace(
+        supports_mamba=lambda: True,
+        protect_cache_paused_node=lambda node_id: None,
+    )
+    scheduler.token_to_kv_pool_allocator = SimpleNamespace(page_size=16)
+    scheduler.spec_algorithm = SimpleNamespace(is_none=lambda: True)
+
+    main_req = SimpleNamespace(
+        rid="main",
+        context_engineering_kind="main",
+        context_engineering_pair_key="p0",
+        is_context_engineering_compact=lambda: False,
+    )
+    committed = [31]
+    fresh_compact = SimpleNamespace(
+        rid="fresh-compact",
+        context_engineering_kind="compact",
+        context_engineering_pair_key="p1",
+        is_context_engineering_compact=lambda: True,
+        is_context_engineering_pause_pending=False,
+        effective_kv_committed_len=lambda: committed[0],
+    )
+    # Only main_req is in last_batch; fresh_compact just joined from prebuilt.
+    scheduler.last_batch = SimpleNamespace(reqs=[main_req])
+    batch = SimpleNamespace(reqs=[main_req, fresh_compact])
+
+    def filter_batch(*, keep_indices):
+        batch.reqs = [batch.reqs[i] for i in keep_indices]
+
+    batch.filter_batch = filter_batch
+    monkeypatch.setattr(
+        scheduler_module,
+        "select_decode_keep_indices",
+        lambda *args, **kwargs: [0],
+    )
+    park = MagicMock(return_value=True)
+    monkeypatch.setattr(scheduler, "_park_compact_in_radix_cache", park)
+
+    # Unaligned (31 % 16 != 0): keep running so it reaches page boundary.
+    assert scheduler._retract_compact_decode_over_budget(batch) == []
+    assert batch.reqs == [main_req, fresh_compact]
+    assert scheduler.pending_compact_pause_queue == []
+    park.assert_not_called()
+
+    # Aligned (32 % 16 == 0) and NOT in last_batch: park immediately instead of
+    # stranding in pending_compact_pause_queue forever.
+    committed[0] = 32
+    assert scheduler._retract_compact_decode_over_budget(batch) == []
+    park.assert_called_once_with(fresh_compact)
+    assert batch.reqs == [main_req]
+    assert scheduler.pending_compact_pause_queue == []
+    assert scheduler.paused_compact_queue == [fresh_compact]
+    assert scheduler.metrics_reporter.num_paused_reqs == 1
+
+
+def test_restore_cache_paused_req_l1_fast_path_skips_match_prefix_and_uses_single_gloo(
+    monkeypatch,
+):
+    committed_len = 32
+    node_id = 77
+    host_lock = [(node_id, object())]
+    device_indices = torch.arange(200, 200 + committed_len, dtype=torch.int64)
+    mamba_src = torch.tensor([5], dtype=torch.int64)
+
+    tree_core = SimpleNamespace(
+        collect_full_kv_indices_to_node=MagicMock(
+            return_value=(device_indices, node_id)
+        ),
+        get_component_device_value=MagicMock(return_value=mamba_src),
+        component_has_host_value_only=MagicMock(return_value=False),
+    )
+    tree_cache = SimpleNamespace(
+        tree_core=tree_core,
+        ongoing_load_back={},
+        inc_lock_ref=MagicMock(
+            return_value=SimpleNamespace(
+                swa_uuid_for_lock=None, skip_lock_node_ids=None
+            )
+        ),
+        _dec_req_lock=MagicMock(),
+        dec_host_lock_refs=MagicMock(),
+        mamba_evictable_size=lambda: 0,
+        full_evictable_size=lambda: 0,
+        _all_reduce_attn_groups=MagicMock(),
+    )
+    mamba_pool = SimpleNamespace(copy_from=MagicMock())
+    req_pool = SimpleNamespace(
+        enable_mamba_extra_buffer=False,
+        mamba_ckpt_pool=None,
+        mamba_pool=mamba_pool,
+        translate_mamba_indices=lambda x: x,
+        available_size=lambda: 4,
+        mamba_allocator=SimpleNamespace(available_size=lambda: 4),
+        free_mamba_cache=MagicMock(),
+        free=MagicMock(),
+    )
+    req = SimpleNamespace(
+        rid="fast-l1-resume",
+        origin_input_ids=list(range(committed_len)),
+        output_ids=[],
+        context_engineering_pause_committed_len=committed_len,
+        context_engineering_pause_pending_token_id=9,
+        context_engineering_pause_node=node_id,
+        context_engineering_pause_host_lock=host_lock,
+        is_context_engineering_cache_paused=True,
+        is_retracted=True,
+        cache_protected_len=0,
+        mamba_pool_idx=None,
+        mamba_needs_clear=True,
+        kv_committed_len=0,
+    )
+
+    queue = decode_module.DecodePreallocQueue.__new__(decode_module.DecodePreallocQueue)
+    queue.pending_compact_resumes = {}
+    queue.tp_rank = 0
+    queue.scheduler = SimpleNamespace(enable_decode_hicache=True)
+    queue.req_to_token_pool = req_pool
+    queue.tree_cache = tree_cache
+    queue.transfer_queue = MagicMock()
+    queue.token_to_kv_pool_allocator = SimpleNamespace(
+        page_size=16, available_size=lambda: 128
+    )
+
+    def preallocate(*args):
+        req.mamba_pool_idx = torch.tensor(3, dtype=torch.int64)
+        return torch.empty(0, dtype=torch.int64)
+
+    queue._pre_alloc = MagicMock(side_effect=preallocate)
+    match_spy = MagicMock(side_effect=AssertionError("match_prefix should be skipped"))
+    monkeypatch.setattr(decode_module, "match_prefix_for_req", match_spy)
+
+    assert queue.restore_cache_paused_req(req) is True
+    match_spy.assert_not_called()
+    tree_core.collect_full_kv_indices_to_node.assert_called_once_with(node_id)
+    # Single combined Gloo MIN collective instead of 3!
+    assert tree_cache._all_reduce_attn_groups.call_count == 1
+    assert req.output_ids == [9]
+    assert req.is_context_engineering_cache_paused is False
+    tree_cache.dec_host_lock_refs.assert_called_once_with(host_lock)
+    mamba_pool.copy_from.assert_called_once()
+
+
+def test_async_retraction_reuses_synced_kv_avail_and_skips_gloo():
+    scheduler = scheduler_module.Scheduler.__new__(scheduler_module.Scheduler)
+    scheduler.enable_overlap = True
+    scheduler.last_batch = None
+    scheduler.server_args = SimpleNamespace(
+        disaggregation_decode_enable_radix_cache=True,
+    )
+    scheduler.token_to_kv_pool_allocator = SimpleNamespace(
+        page_size=16, available_size=lambda: 10000
+    )
+    scheduler.tree_cache = SimpleNamespace(evictable_size=lambda: 5000)
+    scheduler._async_retract_headroom_pages_per_req = lambda: 4
+
+    prealloc = decode_module.DecodePreallocQueue.__new__(
+        decode_module.DecodePreallocQueue
+    )
+    prealloc.pending_retract_d2h = {}
+    prealloc._synced_kv_avail_tokens = None
+    prealloc._compact_resume_min_across_ranks = MagicMock(return_value=15000)
+    prealloc.set_synced_kv_avail_tokens(12000)
+    scheduler.disagg_decode_prealloc_queue = prealloc
+
+    batch = SimpleNamespace(
+        reqs=[SimpleNamespace(rid="r1"), SimpleNamespace(rid="r2")],
+        new_tokens_required_next_decode=lambda: 32,
+    )
+    # threshold = 32 + 2 * 4 * 16 = 160 <= 12000 -> returns False with 0 Gloo calls!
+    assert scheduler._handle_async_retraction(batch, kv_full_retract_flag=False) is False
+    prealloc._compact_resume_min_across_ranks.assert_not_called()
+
+    # Once consumed, a subsequent call falls back to the explicit collective.
+    assert scheduler._handle_async_retraction(batch, kv_full_retract_flag=False) is False
+    prealloc._compact_resume_min_across_ranks.assert_called_once_with(15000)
